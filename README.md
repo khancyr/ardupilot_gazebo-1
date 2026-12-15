@@ -310,6 +310,69 @@ Example usage:
 
 `rc 8 1500` - Gimbal yaw neutral
 
+### 5. Several vehicles in one world
+
+Each vehicle needs its own ArduPilot SITL instance, and so its own ports.
+`sim_vehicle.py -I<n>` runs instance `n`, which talks to the plugin on port
+`9002 + 10 * n`. Give the vehicle's plugins the same instance number,
+`<instance>n</instance>`, and they pick their ports as ArduPilot does, from
+the default port plus `10 * n`:
+
+| Plugin | Setting | Default | Instance `n` |
+|---|---|---|---|
+| `ArduPilotPlugin` | `<fdm_port_in>` | 9002 | `9002 + 10 * n` |
+| `GstCameraPlugin` | `<udp_port>` (video) | 5600 | `5600 + 10 * n` |
+
+A port set to another value stays, as SITL keeps a port given with
+`--sim-port-out`.
+
+Instead of copying a model to change them, override them for each
+`<include>` with `experimental:params`. `element_id` is the plugin's `name`,
+prefixed with the path to it for a plugin in a nested model or a sensor.
+`modify` changes elements that the plugin already has: the models in this
+repository set `<instance>0</instance>` for that. The
+`iris_runway_two_gimbals.sdf` world adds a second `iris_with_gimbal` as
+instance 1:
+
+```xml
+<include>
+  <name>bravo</name>
+  <uri>model://iris_with_gimbal</uri>
+  <pose degrees="true">0 3 0.195 0 0 90</pose>
+  <experimental:params>
+    <plugin element_id="ArduPilotPlugin" action="modify">
+      <instance>1</instance>
+    </plugin>
+    <plugin element_id="gimbal::pitch_link::camera::GstCameraPlugin"
+        action="modify">
+      <instance>1</instance>
+    </plugin>
+  </experimental:params>
+</include>
+```
+
+Run Gazebo, then one SITL instance per vehicle, each in its own terminal:
+
+```bash
+gz sim -v4 -r iris_runway_two_gimbals.sdf
+```
+
+```bash
+sim_vehicle.py -v ArduCopter -f gazebo-iris --model JSON --map --console -I0
+```
+
+```bash
+sim_vehicle.py -v ArduCopter -f gazebo-iris --model JSON --map --console -I1 --sysid 2
+```
+
+`alpha` streams video to port 5600 and `bravo` to port 5610. Each camera
+zooms on a topic of its own, named after its vehicle:
+
+```bash
+gz topic -t /model/bravo/model/gimbal/link/pitch_link/sensor/camera/zoom/cmd_zoom \
+  -m gz.msgs.Double -p 'data: 4'
+```
+
 ## Models
 
 In addition to the Iris and Zephyr models included here, a selection
