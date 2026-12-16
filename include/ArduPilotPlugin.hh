@@ -17,8 +17,11 @@
 #ifndef ARDUPILOTPLUGIN_HH_
 #define ARDUPILOTPLUGIN_HH_
 
+#include <gz/msgs/imu.pb.h>
+
 #include <array>
 #include <memory>
+#include <string>
 
 #include <gz/sim/System.hh>
 #include <sdf/sdf.hh>
@@ -49,6 +52,7 @@ struct servo_packet_32 {
 // Forward declare private data class
 class ArduPilotSocketPrivate;
 class ArduPilotPluginPrivate;
+struct ArduPilotStateSnapshot;
 
 /// \brief Interface ArduPilot from ardupilot stack
 /// modeled after SITL/SIM_*
@@ -167,10 +171,11 @@ class GZ_SIM_VISIBLE ArduPilotPlugin:
   /// \brief Update the motor commands given servo PWM values
   private: void UpdateMotorCommands(const std::array<uint16_t, 32> &_pwm);
 
-  /// \brief Create the state JSON
-  private: void CreateStateJSON(
-      double _simTime,
-      const gz::sim::EntityComponentManager &_ecm) const;
+  /// \brief Create the state JSON of a step from its snapshot and the IMU
+  ///        sample of that step
+  private: std::string CreateStateJSON(
+      const ArduPilotStateSnapshot &_state,
+      const gz::msgs::IMU &_imu) const;
 
   /// \brief Send state to ArduPilot
   private: void SendState() const;
