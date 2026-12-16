@@ -409,6 +409,14 @@ class gz::sim::systems::ArduPilotPluginPrivate
   /// \brief Set once a state has been sent.
   public: std::atomic<bool> haveState{false};
 
+  /// \brief Update period of the IMU sensor, zero if it updates every step.
+  ///        Set before subscribing to the IMU.
+  public: std::chrono::steady_clock::duration imuPeriod{0};
+
+  /// \brief Set once a state was sent with a stale IMU sample. Accessed
+  ///        with the state sender's mutex held.
+  public: bool staleImuReported{false};
+
   /// \brief Keep track of the time the last servo packet was received.
   public: std::chrono::steady_clock::duration lastServoPacketRecvTime{0};
 
@@ -706,6 +714,21 @@ void gz::sim::systems::ArduPilotPlugin::Configure(
   this->dataPtr->stateSender->SetSend([this](
       const ArduPilotStateSnapshot &_state, const ArduPilotImuSample &_imu)
   {
+    // gz-sensors publishes a sample at the first step at or after each
+    // multiple of the IMU period, so a sample older than a few periods was
+    // missed: the IMU topic is not the sensor's, or messages are dropped.
+    const auto imuAge = _state.simTime - _imu.stamp;
+    const auto imuPeriod = this->dataPtr->imuPeriod;
+    if (!this->dataPtr->staleImuReported &&
+        imuPeriod.count() > 0 && imuAge > 3 * imuPeriod)
+    {
+      this->dataPtr->staleImuReported = true;
+      gzwarn << this->dataPtr->LogPrefix() << "IMU sample is "
+             << std::chrono::duration<double, std::milli>(imuAge).count()
+             << " ms old at time "
+             << std::chrono::duration<double>(_state.simTime).count()
+             << " s: sending states with stale IMU data. Reported once.\n";
+    }
     this->CreateStateJSON(_state, _imu, this->dataPtr->json_str);
     this->dataPtr->haveState = true;
     this->SendState();
@@ -1526,6 +1549,15 @@ void gz::sim::systems::ArduPilotPlugin::PreUpdate(
                 gz::sim::components::Link::typeId))
             {
                 this->dataPtr->imuLink = parent;
+
+                const double imuRate = _ecm.Component<
+                    gz::sim::components::Imu>(imuEntity)->Data().UpdateRate();
+                if (imuRate > 0.0)
+                {
+                    this->dataPtr->imuPeriod = std::chrono::duration_cast<
+                        std::chrono::steady_clock::duration>(
+                            std::chrono::duration<double>(1.0 / imuRate));
+                }
 
                 // Subscribe where the IMU system publishes. It records that
                 // topic in SensorTopic when it creates the sensor, which may
