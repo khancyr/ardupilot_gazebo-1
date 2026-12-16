@@ -301,11 +301,13 @@ class ArduPilotStateSender
     }
   }
 
-  /// \brief Drop the pending state, of a step before a world reset.
+  /// \brief The world was reset: forget the pending state and the IMU
+  ///        sample, both of a step before the reset.
   public: void Reset()
   {
     std::lock_guard<std::mutex> lock(this->mutex);
     this->pending.reset();
+    this->imu.reset();
   }
 
   /// \brief Send nothing from now on. Returns once no send is running:
@@ -327,20 +329,16 @@ class ArduPilotStateSender
   }
 
   /// \brief Send the pending state if its IMU sample is in, or with the
-  ///        latest sample if _fence. Without any IMU sample yet there is no
-  ///        state. Call with the mutex held.
+  ///        latest sample if _fence. Without an IMU sample there is no
+  ///        state, and a sample stamped after the pending step was
+  ///        published before a world reset and delivered after it: wait for
+  ///        a sample of the new timeline. The next step replaces a pending
+  ///        state left waiting. Call with the mutex held.
   private: void TrySend(bool _fence)
   {
-    if (!this->pending)
+    if (!this->pending || !this->imu ||
+        this->imu->stamp > this->pending->simTime)
     {
-      return;
-    }
-    if (!this->imu)
-    {
-      if (_fence)
-      {
-        this->pending.reset();
-      }
       return;
     }
     if (!_fence && this->imu->stamp != this->pending->simTime)
