@@ -410,13 +410,16 @@ class gz::sim::systems::ArduPilotPluginPrivate
   /// \brief The address for the flight dynamics model (i.e. this plugin)
   public: std::string fdm_address{"127.0.0.1"};
 
-  /// \brief The address for the SITL flight controller - auto detected
+  /// \brief The address for the SITL flight controller - auto detected.
+  ///        Written by the main thread with the state sender's mutex held,
+  ///        read by threads sending the state with it held.
   public: std::string fcu_address;
 
   /// \brief The port for the flight dynamics model
   public: uint16_t fdm_port_in{9002};
 
-  /// \brief The port for the SITL flight controller - auto detected
+  /// \brief The port for the SITL flight controller - auto detected.
+  ///        Guarded as fcu_address.
   public: uint16_t fcu_port_out{0};
 
   /// \brief The name of the IMU sensor
@@ -1928,13 +1931,18 @@ bool gz::sim::systems::ArduPilotPlugin::ReceiveServoPacket()
     uint32_t pkt_frame_count{0};
     std::array<uint16_t, 32> pkt_pwm;
     ssize_t recvSize{-1};
+    // ArduPilotStateSender sends the state from other threads, reading
+    // ArduPilot's address with its mutex held: receive into a copy, and
+    // store a new address with that mutex held.
+    std::string fcuAddress = this->dataPtr->fcu_address;
+    uint16_t fcuPortOut = this->dataPtr->fcu_port_out;
     if (this->dataPtr->have32Channels)
     {
       servo_packet_32 pkt;
       recvSize = getServoPacket(
           this->dataPtr->sock,
-          this->dataPtr->fcu_address,
-          this->dataPtr->fcu_port_out,
+          fcuAddress,
+          fcuPortOut,
           waitMs,
           this->dataPtr->LogPrefix(),
           pkt);
@@ -1948,8 +1956,8 @@ bool gz::sim::systems::ArduPilotPlugin::ReceiveServoPacket()
       servo_packet_16 pkt;
       recvSize = getServoPacket(
           this->dataPtr->sock,
-          this->dataPtr->fcu_address,
-          this->dataPtr->fcu_port_out,
+          fcuAddress,
+          fcuPortOut,
           waitMs,
           this->dataPtr->LogPrefix(),
           pkt);
@@ -1957,6 +1965,14 @@ bool gz::sim::systems::ArduPilotPlugin::ReceiveServoPacket()
       pkt_frame_rate = pkt.frame_rate;
       pkt_frame_count = pkt.frame_count;
       std::copy(std::begin(pkt.pwm), std::end(pkt.pwm), std::begin(pkt_pwm));
+    }
+    if (recvSize != -1 && (fcuAddress != this->dataPtr->fcu_address ||
+        fcuPortOut != this->dataPtr->fcu_port_out))
+    {
+        this->dataPtr->stateSender.Locked([&]() {
+            this->dataPtr->fcu_address = fcuAddress;
+            this->dataPtr->fcu_port_out = fcuPortOut;
+        });
     }
 
     // didn't receive a packet, increment timeout count if online, then return
