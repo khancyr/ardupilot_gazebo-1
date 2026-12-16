@@ -26,11 +26,6 @@
 
 namespace gz
 {
-namespace msgs
-{
-class IMU;
-}  // namespace msgs
-
 namespace sim
 {
 namespace systems
@@ -55,6 +50,7 @@ struct servo_packet_32 {
 // Forward declare private data class
 class ArduPilotSocketPrivate;
 class ArduPilotPluginPrivate;
+struct ArduPilotImuSample;
 struct ArduPilotStateSnapshot;
 
 /// \brief Interface ArduPilot from ardupilot stack
@@ -178,7 +174,7 @@ class GZ_SIM_VISIBLE ArduPilotPlugin:
   ///        sample
   private: std::string CreateStateJSON(
       const ArduPilotStateSnapshot &_state,
-      const gz::msgs::IMU &_imu) const;
+      const ArduPilotImuSample &_imu) const;
 
   /// \brief Send state to ArduPilot
   private: void SendState() const;

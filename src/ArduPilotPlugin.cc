@@ -202,6 +202,20 @@ typedef std::shared_ptr<OnMessageWrapper<
     gz::msgs::LaserScan>> RangeOnMessageWrapperPtr;
 
 /////////////////////////////////////////////////
+/// \brief What the state uses from an IMU message.
+struct gz::sim::systems::ArduPilotImuSample
+{
+  /// \brief Sim time of the sample (the message header stamp).
+  std::chrono::steady_clock::duration stamp{0};
+
+  /// \brief Angular velocity in the sensor frame.
+  gz::math::Vector3d angularVel;
+
+  /// \brief Linear acceleration in the sensor frame.
+  gz::math::Vector3d linearAccel;
+};
+
+/////////////////////////////////////////////////
 /// \brief State of a step, read from the ECM in PostUpdate() and sent to
 ///        ArduPilot with an IMU sample.
 struct gz::sim::systems::ArduPilotStateSnapshot
@@ -302,13 +316,10 @@ class gz::sim::systems::ArduPilotPluginPrivate
   /// \brief We need an gz-transport Node to subscribe to IMU data
   public: gz::transport::Node node;
 
-  /// \brief A copy of the most recently received IMU data message
-  public: gz::msgs::IMU imuMsg;
+  /// \brief The most recently received IMU sample, none before the first
+  public: std::optional<ArduPilotImuSample> imuSample;
 
-  /// \brief Have we received at least one IMU data message?
-  public: bool imuMsgValid{false};
-
-  /// \brief This mutex should be used when accessing imuMsg or imuMsgValid
+  /// \brief This mutex should be used when accessing imuSample
   public: std::mutex imuMsgMutex;
 
   /// \brief This subscriber callback latches the most recently received
@@ -324,13 +335,15 @@ class gz::sim::systems::ArduPilotPluginPrivate
     }
     {
       std::lock_guard<std::mutex> lock(this->imuMsgMutex);
-      if (!imuMsgValid)
+      if (!this->imuSample)
       {
         // a timeout before the first sample says nothing about the schedule
         imuWaitDisabled = false;
       }
-      imuMsg = _msg;
-      imuMsgValid = true;
+      this->imuSample = ArduPilotImuSample{
+          gz::msgs::Convert(_msg.header().stamp()),
+          gz::msgs::Convert(_msg.angular_velocity()),
+          gz::msgs::Convert(_msg.linear_acceleration())};
     }
     this->imuCv.notify_all();
   }
@@ -360,11 +373,11 @@ class gz::sim::systems::ArduPilotPluginPrivate
       return;
     }
     const auto received = [&]() {
-      if (!this->imuMsgValid)
+      if (!this->imuSample)
       {
         return false;
       }
-      const auto stamp = gz::msgs::Convert(this->imuMsg.header().stamp());
+      const auto stamp = this->imuSample->stamp;
       return stamp >= _simTime ||
           !SensorSampleDue(stamp, _simTime, this->imuPeriod);
     };
@@ -378,7 +391,7 @@ class gz::sim::systems::ArduPilotPluginPrivate
              << "IMU sample for sim time "
              << std::chrono::duration<double>(_simTime).count()
              << " s not received, "
-             << (this->imuMsgValid ?
+             << (this->imuSample ?
                  "sending the latest IMU sample from now on. With gz-sensors"
                  " older than 8.3.0 / 9.3.0 / 10.2.0, use an IMU update rate"
                  " whose period is a whole number of milliseconds.\n" :
@@ -1508,13 +1521,10 @@ void gz::sim::systems::ArduPilotPlugin::PreUpdate(
             const ArduPilotStateSnapshot state = *this->dataPtr->pendingState;
             this->dataPtr->pendingState.reset();
             this->dataPtr->WaitForImu(state.simTime);
-            std::optional<gz::msgs::IMU> imu;
+            std::optional<ArduPilotImuSample> imu;
             {
                 std::lock_guard<std::mutex> lock(this->dataPtr->imuMsgMutex);
-                if (this->dataPtr->imuMsgValid)
-                {
-                    imu = this->dataPtr->imuMsg;
-                }
+                imu = this->dataPtr->imuSample;
             }
             // no IMU sample yet: no state
             if (imu)
@@ -2093,9 +2103,8 @@ void gz::sim::systems::ArduPilotPlugin::UpdateMotorCommands(
 /////////////////////////////////////////////////
 std::string gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
     const ArduPilotStateSnapshot &_state,
-    const gz::msgs::IMU &_imu) const
+    const ArduPilotImuSample &_imu) const
 {
-    const gz::msgs::IMU &imuMsg = _imu;
 
     // it is assumed that the imu orientation conforms to the
     // aircraft convention:
@@ -2104,18 +2113,10 @@ std::string gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
     //   z-down
 
     // get linear acceleration
-    gz::math::Vector3d linearAccel{
-        imuMsg.linear_acceleration().x(),
-        imuMsg.linear_acceleration().y(),
-        imuMsg.linear_acceleration().z()
-    };
+    const gz::math::Vector3d &linearAccel = _imu.linearAccel;
 
     // get angular velocity
-    gz::math::Vector3d angularVel{
-        imuMsg.angular_velocity().x(),
-        imuMsg.angular_velocity().y(),
-        imuMsg.angular_velocity().z(),
-    };
+    const gz::math::Vector3d &angularVel = _imu.angularVel;
 
     /*
       Gazebo versus ArduPilot frame conventions
