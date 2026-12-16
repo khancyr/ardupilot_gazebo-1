@@ -35,6 +35,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <gz/common/Console.hh>
 #include <gz/math/Vector3.hh>
@@ -93,14 +94,15 @@ std::string WorldSdf(double _imuRate, uint16_t _port)
   return sdf.str();
 }
 
-/// \brief What a lock-step run produced.
+/// \brief What a lock-step run produced, by timeline: a world reset starts
+///        a new one.
 struct SitlRun
 {
   /// \brief JSON state packets, by their timestamp in ns.
-  std::map<int64_t, std::string> json;
+  std::vector<std::multimap<int64_t, std::string>> json;
 
   /// \brief IMU samples published by the sensor, by their stamp in ns.
-  std::map<int64_t, gz::msgs::IMU> imu;
+  std::vector<std::map<int64_t, gz::msgs::IMU>> imu;
 
   /// \brief What the server logged to stderr.
   std::string log;
@@ -111,11 +113,17 @@ int64_t ToNs(double _seconds)
   return std::llround(_seconds * 1e9);
 }
 
-/// \brief Run the world for _iterations steps with a fake ArduPilot SITL that
-///        sends a servo packet each time it receives a state packet.
-SitlRun RunSitl(double _imuRate, uint16_t _port, int _iterations)
+/// \brief Run the world, by calling _run on its server, with a fake
+///        ArduPilot SITL that sends a servo packet each time it receives a
+///        state packet. _run increments its second argument when it starts a
+///        new timeline, once the previous one's messages are received.
+SitlRun RunSitl(double _imuRate, uint16_t _port,
+    const std::function<void(gz::sim::Server &, std::atomic<size_t> &)> &_run)
 {
   SitlRun run;
+  std::atomic<size_t> timeline{0};
+  run.json.resize(4);
+  run.imu.resize(4);
 
   // ctest runs each test case in its own process, maybe in parallel: keep
   // their topics apart
@@ -155,7 +163,7 @@ SitlRun RunSitl(double _imuRate, uint16_t _port, int _iterations)
           [&](const gz::msgs::IMU &_msg)
           {
             std::lock_guard<std::mutex> lock(imuMutex);
-            run.imu[ToNs(std::chrono::duration<double>(
+            run.imu.at(timeline)[ToNs(std::chrono::duration<double>(
                 gz::msgs::Convert(_msg.header().stamp())).count())] = _msg;
           }));
 
@@ -181,12 +189,13 @@ SitlRun RunSitl(double _imuRate, uint16_t _port, int _iterations)
       doc.Parse(buf);
       if (!doc.HasParseError() && doc.HasMember("timestamp"))
       {
-        run.json[ToNs(doc["timestamp"].GetDouble())] = buf;
+        run.json.at(timeline).emplace(
+            ToNs(doc["timestamp"].GetDouble()), buf);
       }
     }
   });
 
-  fixture.Server()->Run(true, _iterations, false);
+  _run(*fixture.Server(), timeline);
   done = true;
   sitl.join();
   node.Unsubscribe(imuTopic);
@@ -203,7 +212,19 @@ SitlRun RunSitl(double _imuRate, uint16_t _port, int _iterations)
   std::fputs(run.log.c_str(), stderr);
 
   std::lock_guard<std::mutex> lock(imuMutex);
+  run.json.resize(timeline + 1);
+  run.imu.resize(timeline + 1);
   return run;
+}
+
+/// \brief Run the world for _iterations steps.
+SitlRun RunSitl(double _imuRate, uint16_t _port, int _iterations)
+{
+  return RunSitl(_imuRate, _port,
+      [_iterations](gz::sim::Server &_server, std::atomic<size_t> &)
+      {
+        _server.Run(true, _iterations, false);
+      });
 }
 
 /// \brief Return the gyro and accel of a state packet.
@@ -217,6 +238,53 @@ std::pair<gz::math::Vector3d, gz::math::Vector3d> JsonImu(
   return {
     {gyro[0].GetDouble(), gyro[1].GetDouble(), gyro[2].GetDouble()},
     {accel[0].GetDouble(), accel[1].GetDouble(), accel[2].GetDouble()}};
+}
+
+/// \brief Check that each state packet carries the IMU sample of its own
+///        step, or the latest sample when the IMU does not publish at that
+///        step, of the same timeline. Returns how many states were checked.
+size_t ExpectStatesUseTheirImuSample(const SitlRun &_run)
+{
+  const auto &states = _run.json;
+  const auto &samples = _run.imu;
+
+  size_t checked = 0;
+  int mismatches = 0;
+  std::string first;
+  for (size_t t = 0; t < states.size() && t < samples.size(); ++t)
+  {
+    for (const auto &[stamp, json] : states[t])
+    {
+      auto sample = samples[t].upper_bound(stamp);
+      if (sample == samples[t].begin())
+      {
+        ADD_FAILURE() << "no IMU sample before " << stamp << " ns in"
+                      << " timeline " << t;
+        continue;
+      }
+      --sample;
+      ++checked;
+      const auto [gyro, accel] = JsonImu(json);
+      const auto &msg = sample->second;
+      if (gyro != gz::math::Vector3d(msg.angular_velocity().x(),
+              msg.angular_velocity().y(), msg.angular_velocity().z()) ||
+          accel != gz::math::Vector3d(msg.linear_acceleration().x(),
+              msg.linear_acceleration().y(), msg.linear_acceleration().z()))
+      {
+        if (mismatches++ == 0)
+        {
+          first = "state at " + std::to_string(stamp) + " ns in timeline " +
+              std::to_string(t) + " does not carry the IMU sample stamped " +
+              std::to_string(sample->first) + " ns";
+        }
+      }
+    }
+  }
+  EXPECT_EQ(mismatches, 0) << "out of " << checked << ", first: " << first;
+
+  // the state must never carry a sample missed by the plugin
+  EXPECT_EQ(_run.log.find("stale IMU"), std::string::npos) << _run.log;
+  return checked;
 }
 }  // namespace
 
@@ -232,38 +300,61 @@ TEST_P(ImuSync, StateUsesImuSampleOfItsStep)
   const double rate = GetParam();
   const auto run = RunSitl(rate, static_cast<uint16_t>(19000 + rate), 1000);
 
-  ASSERT_GT(run.json.size(), 500u);
-  ASSERT_GT(run.imu.size(), 1u);
+  ASSERT_GT(run.imu[0].size(), 1u);
   // the test is only meaningful if the IMU reading changes
-  ASSERT_NE(run.imu.begin()->second.angular_velocity().x(),
-            run.imu.rbegin()->second.angular_velocity().x());
+  ASSERT_NE(run.imu[0].begin()->second.angular_velocity().x(),
+            run.imu[0].rbegin()->second.angular_velocity().x());
+  EXPECT_GT(ExpectStatesUseTheirImuSample(run), 500u);
+}
 
-  int mismatches = 0;
-  std::string first;
-  for (const auto &[stamp, json] : run.json)
-  {
-    auto sample = run.imu.upper_bound(stamp);
-    ASSERT_NE(sample, run.imu.begin()) << "no IMU sample before " << stamp;
-    --sample;
-    const auto [gyro, accel] = JsonImu(json);
-    const auto &msg = sample->second;
-    if (gyro != gz::math::Vector3d(msg.angular_velocity().x(),
-            msg.angular_velocity().y(), msg.angular_velocity().z()) ||
-        accel != gz::math::Vector3d(msg.linear_acceleration().x(),
-            msg.linear_acceleration().y(), msg.linear_acceleration().z()))
-    {
-      if (mismatches++ == 0)
+// Pausing the world must not send a state, nor send the next ones with a
+// sample of another step.
+TEST_P(ImuSync, Pause)
+{
+  const double rate = GetParam();
+  const auto run = RunSitl(rate, static_cast<uint16_t>(19010 + rate),
+      [](gz::sim::Server &_server, std::atomic<size_t> &)
       {
-        first = "state at " + std::to_string(stamp) + " ns does not carry"
-            " the IMU sample stamped " + std::to_string(sample->first) + " ns";
-      }
-    }
-  }
-  EXPECT_EQ(mismatches, 0) << "out of " << run.json.size() << ", first: "
-                           << first;
+        _server.Run(true, 500, false);
+        for (int i = 0; i < 50; ++i)
+        {
+          _server.RunOnce(true);
+        }
+        _server.Run(true, 500, false);
+      });
 
-  // waiting for the IMU must not time out
-  EXPECT_EQ(run.log.find("not received"), std::string::npos);
+  EXPECT_GT(ExpectStatesUseTheirImuSample(run), 500u);
+  // paused steps do not advance the time, nor send states
+  ASSERT_FALSE(run.json[0].empty());
+  EXPECT_LE(run.json[0].rbegin()->first, ToNs(1.0));
+  for (auto it = run.json[0].begin(); it != run.json[0].end();)
+  {
+    EXPECT_EQ(run.json[0].count(it->first), 1u)
+        << "state at " << it->first << " ns sent more than once";
+    it = run.json[0].upper_bound(it->first);
+  }
+}
+
+// After a world reset, states must carry samples of the new timeline only.
+TEST_P(ImuSync, WorldReset)
+{
+  const double rate = GetParam();
+  const auto run = RunSitl(rate, static_cast<uint16_t>(19020 + rate),
+      [](gz::sim::Server &_server, std::atomic<size_t> &_timeline)
+      {
+        _server.Run(true, 500, false);
+        // the reset request is read during a step, and applies at the next
+        _server.ResetAll();
+        _server.Run(true, 1, false);
+        // let the messages of the steps done arrive
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        ++_timeline;
+        _server.Run(true, 1000, false);
+      });
+
+  ASSERT_EQ(run.json.size(), 2u);
+  EXPECT_FALSE(run.json[1].empty()) << "no state after the reset";
+  EXPECT_GT(ExpectStatesUseTheirImuSample(run), 500u);
 }
 
 INSTANTIATE_TEST_SUITE_P(Rates, ImuSync,
@@ -278,13 +369,15 @@ TEST(ImuSync, Reproducible)
 {
   const auto a = RunSitl(1000.0, 19100, 1000);
   const auto b = RunSitl(1000.0, 19101, 1000);
+  const auto &statesA = a.json;
+  const auto &statesB = b.json;
 
   int common = 0;
   int different = 0;
-  for (const auto &[stamp, json] : a.json)
+  for (const auto &[stamp, json] : statesA[0])
   {
-    const auto other = b.json.find(stamp);
-    if (other == b.json.end())
+    const auto other = statesB[0].find(stamp);
+    if (other == statesB[0].end())
     {
       continue;
     }
