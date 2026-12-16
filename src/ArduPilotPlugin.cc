@@ -202,6 +202,24 @@ typedef std::shared_ptr<OnMessageWrapper<
     gz::msgs::LaserScan>> RangeOnMessageWrapperPtr;
 
 /////////////////////////////////////////////////
+/// \brief State of a step, read from the ECM in PostUpdate() and sent to
+///        ArduPilot with an IMU sample.
+struct gz::sim::systems::ArduPilotStateSnapshot
+{
+  /// \brief Sim time of the step.
+  std::chrono::steady_clock::duration simTime{0};
+
+  /// \brief World pose of the IMU link.
+  gz::math::Pose3d wldGToBdyG;
+
+  /// \brief World linear velocity of the IMU link.
+  gz::math::Vector3d velWldG;
+
+  /// \brief World pose of the anemometer, if there is one.
+  std::optional<gz::math::Pose3d> wldGToSnsG;
+};
+
+/////////////////////////////////////////////////
 // Private data class
 class gz::sim::systems::ArduPilotPluginPrivate
 {
@@ -233,11 +251,10 @@ class gz::sim::systems::ArduPilotPluginPrivate
   /// \brief keep track of controller update sim-time.
   public: std::chrono::steady_clock::duration lastControllerUpdateTime{0};
 
-  /// \brief Sim time of a step whose state is still to be sent to ArduPilot.
-  ///        PostUpdate() sets it and the next PreUpdate() sends the state,
-  ///        once every system (including the IMU) has published that step.
-  public: std::optional<std::chrono::steady_clock::duration>
-      pendingStateTime;
+  /// \brief State of a step still to be sent to ArduPilot. PostUpdate()
+  ///        sets it and the next PreUpdate() sends it, once every system
+  ///        (including the IMU) has published that step.
+  public: std::optional<ArduPilotStateSnapshot> pendingState;
 
   /// \brief Keep track of the time the last servo packet was received.
   public: std::chrono::steady_clock::duration lastServoPacketRecvTime{0};
@@ -552,7 +569,7 @@ void gz::sim::systems::ArduPilotPlugin::Reset(const UpdateInfo &/*_info*/,
   }
 
   // the pending state is of a step before the reset
-  this->dataPtr->pendingStateTime.reset();
+  this->dataPtr->pendingState.reset();
   {
     std::lock_guard<std::mutex> lock(this->dataPtr->imuMsgMutex);
     this->dataPtr->imuWaitDisabled = false;
@@ -1485,15 +1502,26 @@ void gz::sim::systems::ArduPilotPlugin::PreUpdate(
     }
     else
     {
-        // Send the state of the previous step (see pendingStateTime).
-        if (this->dataPtr->pendingStateTime)
+        // Send the state of the previous step (see pendingState).
+        if (this->dataPtr->pendingState)
         {
-            const auto simTime = *this->dataPtr->pendingStateTime;
-            this->dataPtr->pendingStateTime.reset();
-            this->dataPtr->WaitForImu(simTime);
-            this->CreateStateJSON(
-                std::chrono::duration<double>(simTime).count(), _ecm);
-            this->SendState();
+            const ArduPilotStateSnapshot state = *this->dataPtr->pendingState;
+            this->dataPtr->pendingState.reset();
+            this->dataPtr->WaitForImu(state.simTime);
+            std::optional<gz::msgs::IMU> imu;
+            {
+                std::lock_guard<std::mutex> lock(this->dataPtr->imuMsgMutex);
+                if (this->dataPtr->imuMsgValid)
+                {
+                    imu = this->dataPtr->imuMsg;
+                }
+            }
+            // no IMU sample yet: no state
+            if (imu)
+            {
+                this->dataPtr->json_str = this->CreateStateJSON(state, *imu);
+                this->SendState();
+            }
         }
 
         // Update the control surfaces.
@@ -1542,7 +1570,7 @@ void gz::sim::systems::ArduPilotPlugin::PreUpdate(
 /////////////////////////////////////////////////
 void gz::sim::systems::ArduPilotPlugin::PostUpdate(
     const gz::sim::UpdateInfo &_info,
-    const gz::sim::EntityComponentManager &/*_ecm*/)
+    const gz::sim::EntityComponentManager &_ecm)
 {
     if (!this->dataPtr->configured)
     {
@@ -1551,15 +1579,33 @@ void gz::sim::systems::ArduPilotPlugin::PostUpdate(
 
     std::lock_guard<std::mutex> lock(this->dataPtr->mutex);
 
-    // Mark the new state for sending. Other systems, including the IMU
+    // Read the new state for sending. Other systems, including the IMU
     // sensor, publish this step's data from their PostUpdate(), which runs
     // concurrently with this one, so the state is sent from the next
     // PreUpdate() instead.
     if (!_info.paused && _info.simTime > this->dataPtr->lastControllerUpdateTime
         && this->dataPtr->arduPilotOnline)
     {
-        this->dataPtr->pendingStateTime = _info.simTime;
         this->dataPtr->lastControllerUpdateTime = _info.simTime;
+
+        const auto *worldPose = _ecm.Component<gz::sim::components::WorldPose>(
+            this->dataPtr->imuLink);
+        const auto *worldLinearVel =
+            _ecm.Component<gz::sim::components::WorldLinearVelocity>(
+                this->dataPtr->imuLink);
+        if (worldPose != nullptr && worldLinearVel != nullptr)
+        {
+            ArduPilotStateSnapshot state;
+            state.simTime = _info.simTime;
+            state.wldGToBdyG = worldPose->Data();
+            state.velWldG = worldLinearVel->Data();
+            if (this->dataPtr->anemometerInitialized)
+            {
+                state.wldGToSnsG = gz::sim::worldPose(
+                    this->dataPtr->anemometerEntity, _ecm);
+            }
+            this->dataPtr->pendingState = state;
+        }
     }
 }
 
@@ -2045,22 +2091,11 @@ void gz::sim::systems::ArduPilotPlugin::UpdateMotorCommands(
 }
 
 /////////////////////////////////////////////////
-void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
-    double _simTime,
-    const gz::sim::EntityComponentManager &_ecm) const
+std::string gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
+    const ArduPilotStateSnapshot &_state,
+    const gz::msgs::IMU &_imu) const
 {
-    // Make a local copy of the latest IMU data (it's filled in
-    // on receipt by ImuCb()).
-    gz::msgs::IMU imuMsg;
-    {
-        std::lock_guard<std::mutex> lock(this->dataPtr->imuMsgMutex);
-        // Wait until we've received a valid message.
-        if (!this->dataPtr->imuMsgValid)
-        {
-            return;
-        }
-        imuMsg = this->dataPtr->imuMsg;
-    }
+    const gz::msgs::IMU &imuMsg = _imu;
 
     // it is assumed that the imu orientation conforms to the
     // aircraft convention:
@@ -2162,15 +2197,6 @@ void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
         wldAToBdyA = wldAToWldG * wldGToBdyG * bdyAToBdyG.Inverse()
     */
 
-    // get pose and velocity in Gazebo world frame
-    const gz::sim::components::WorldPose* worldPose =
-        _ecm.Component<gz::sim::components::WorldPose>(
-            this->dataPtr->imuLink);
-
-    const gz::sim::components::WorldLinearVelocity* worldLinearVel =
-        _ecm.Component<gz::sim::components::WorldLinearVelocity>(
-            this->dataPtr->imuLink);
-
     // position and orientation transform (Aircraft world to Aircraft body)
     gz::math::Pose3d bdyAToBdyG =
         this->dataPtr->modelXYZToAirplaneXForwardZDown.Inverse();
@@ -2185,16 +2211,17 @@ void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
     gz::math::Pose3d wldAToWldG = this->dataPtr->gazeboXYZToNED.Inverse();
     // gz::math::Pose3d wldAToWldG = this->dataPtr->gazeboXYZToNED;
 
-    gz::math::Pose3d wldGToBdyG = worldPose->Data();
+    gz::math::Pose3d wldGToBdyG = _state.wldGToBdyG;
     gz::math::Pose3d wldAToBdyA =
         wldAToWldG * wldGToBdyG * bdyAToBdyG.Inverse();
 
     // velocity transformation
-    gz::math::Vector3d velWldG = worldLinearVel->Data();
+    gz::math::Vector3d velWldG = _state.velWldG;
     gz::math::Vector3d velWldA = wldAToWldG.Rot() * velWldG + wldAToWldG.Pos();
 
     // require the duration since sim start in seconds
-    double timestamp = _simTime;
+    double timestamp =
+        std::chrono::duration<double>(_state.simTime).count();
 
     // Anemometer
     // AP_WindVane_SITL use apparent wind speed and dir in body frame.
@@ -2203,7 +2230,7 @@ void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
     double windSpdBdyA{0.0};
     double windDirBdyA{0.0};
 
-    if (this->dataPtr->anemometerInitialized)
+    if (_state.wldGToSnsG)
     {
         std::lock_guard<std::mutex> lock(this->dataPtr->anemometerMsgMutex);
 
@@ -2211,8 +2238,7 @@ void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
         auto windVelSnsG = gz::msgs::Convert(this->dataPtr->anemometerMsg);
 
         // sensor pose relative to the world frame
-        auto wldGToSnsG = gz::sim::worldPose(
-            this->dataPtr->anemometerEntity, _ecm);
+        const gz::math::Pose3d &wldGToSnsG = *_state.wldGToSnsG;
 
         auto bdyAToWldA = wldAToBdyA.Inverse();
         auto bdyAToSnsG = bdyAToWldA * wldAToWldG * wldGToSnsG;
@@ -2307,7 +2333,7 @@ void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
     }
 
     // Wind sensor
-    if (this->dataPtr->anemometerInitialized)
+    if (_state.wldGToSnsG)
     {
       writer.Key("windvane");
       writer.StartObject();
@@ -2329,8 +2355,7 @@ void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
     writer.EndObject();
 
     // get JSON
-    this->dataPtr->json_str = "\n" + std::string(s.GetString()) + "\n";
-    // gzdbg << this->dataPtr->json_str << "\n";
+    return "\n" + std::string(s.GetString()) + "\n";
 }
 
 /////////////////////////////////////////////////
