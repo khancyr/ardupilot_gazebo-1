@@ -308,6 +308,16 @@ class ArduPilotStateSender
     this->pending.reset();
   }
 
+  /// \brief Send nothing from now on. Returns once no send is running:
+  ///        the plugin is being destroyed while gz-transport may still
+  ///        deliver messages to the sender.
+  public: void Stop()
+  {
+    std::lock_guard<std::mutex> lock(this->mutex);
+    this->pending.reset();
+    this->send = nullptr;
+  }
+
   /// \brief Run _fn with the mutex held, so that no state is sent meanwhile.
   public: template <typename Fn>
   void Locked(Fn &&_fn)
@@ -393,7 +403,10 @@ class gz::sim::systems::ArduPilotPluginPrivate
   public: std::chrono::steady_clock::duration lastControllerUpdateTime{0};
 
   /// \brief Sends each step's state with the IMU sample of that step.
-  public: ArduPilotStateSender stateSender;
+  ///        Shared with the IMU and clock subscriptions, which hold it
+  ///        weakly, so they cannot reach a destroyed plugin.
+  public: std::shared_ptr<ArduPilotStateSender> stateSender{
+      std::make_shared<ArduPilotStateSender>()};
 
   /// \brief Set once a state has been sent.
   public: std::atomic<bool> haveState{false};
@@ -446,33 +459,6 @@ class gz::sim::systems::ArduPilotPluginPrivate
 
   /// \brief We need an gz-transport Node to subscribe to IMU data
   public: gz::transport::Node node;
-
-  /// \brief IMU subscriber callback. Messages from other processes are
-  ///        ignored: another simulation on this host and partition, with the
-  ///        same world and model names, publishes on the same topic.
-  public: void ImuCb(const gz::msgs::IMU &_msg,
-                     const gz::transport::MessageInfo &_info)
-  {
-    if (!_info.IntraProcess())
-    {
-      return;
-    }
-    this->stateSender.OnImu(ArduPilotImuSample{
-        gz::msgs::Convert(_msg.header().stamp()),
-        gz::msgs::Convert(_msg.angular_velocity()),
-        gz::msgs::Convert(_msg.linear_acceleration())});
-  }
-
-  /// \brief World clock callback (see ArduPilotStateSender).
-  public: void ClockCb(const gz::msgs::Clock &_msg,
-                       const gz::transport::MessageInfo &_info)
-  {
-    if (!_info.IntraProcess())
-    {
-      return;
-    }
-    this->stateSender.OnClock(gz::msgs::Convert(_msg.sim()));
-  }
 
   // Range sensors
 
@@ -540,7 +526,9 @@ class gz::sim::systems::ArduPilotPluginPrivate
   public: void AnemometerCb(const gz::msgs::Vector3d &_msg,
                             const gz::transport::MessageInfo &_info)
   {
-    // see ImuCb()
+    // Ignore messages from other processes: another simulation on this host
+    // and partition, with the same world and model names, publishes on the
+    // same topic.
     if (!_info.IntraProcess())
     {
       return;
@@ -648,6 +636,9 @@ gz::sim::systems::ArduPilotPlugin::ArduPilotPlugin()
 /////////////////////////////////////////////////
 gz::sim::systems::ArduPilotPlugin::~ArduPilotPlugin()
 {
+  // The state sender sends from gz-transport's delivery thread: stop it,
+  // and wait for a send in progress, before the plugin goes.
+  this->dataPtr->stateSender->Stop();
 }
 
 /////////////////////////////////////////////////
@@ -660,7 +651,7 @@ void gz::sim::systems::ArduPilotPlugin::Reset(const UpdateInfo &/*_info*/,
   }
 
   // the pending state is of a step before the reset
-  this->dataPtr->stateSender.Reset();
+  this->dataPtr->stateSender->Reset();
 
   if (!_ecm.EntityHasComponentType(this->dataPtr->imuLink,
       components::WorldPose::typeId))
@@ -714,7 +705,7 @@ void gz::sim::systems::ArduPilotPlugin::Configure(
   // Make a clone so that we can call non-const methods
   sdf::ElementPtr sdfClone = _sdf->Clone();
 
-  this->dataPtr->stateSender.SetSend([this](
+  this->dataPtr->stateSender->SetSend([this](
       const ArduPilotStateSnapshot &_state, const ArduPilotImuSample &_imu)
   {
     this->CreateStateJSON(_state, _imu, this->dataPtr->json_str);
@@ -1580,14 +1571,40 @@ void gz::sim::systems::ArduPilotPlugin::PreUpdate(
             return;
         }
 
-        this->dataPtr->node.Subscribe(imuTopicName,
-            &gz::sim::systems::ArduPilotPluginPrivate::ImuCb,
-            this->dataPtr.get());
+        // The IMU samples and the world clock go to the state sender (see
+        // ArduPilotStateSender). Messages from other processes are ignored:
+        // another simulation on this host and partition, with the same
+        // world and model names, publishes on the same topics.
+        std::weak_ptr<ArduPilotStateSender> sender = this->dataPtr->stateSender;
+        std::function<void(const gz::msgs::IMU &,
+            const gz::transport::MessageInfo &)> imuCb =
+            [sender](const gz::msgs::IMU &_msg,
+                     const gz::transport::MessageInfo &_info)
+        {
+            auto stateSender = sender.lock();
+            if (stateSender && _info.IntraProcess())
+            {
+                stateSender->OnImu(ArduPilotImuSample{
+                    gz::msgs::Convert(_msg.header().stamp()),
+                    gz::msgs::Convert(_msg.angular_velocity()),
+                    gz::msgs::Convert(_msg.linear_acceleration())});
+            }
+        };
+        std::function<void(const gz::msgs::Clock &,
+            const gz::transport::MessageInfo &)> clockCb =
+            [sender](const gz::msgs::Clock &_msg,
+                     const gz::transport::MessageInfo &_info)
+        {
+            auto stateSender = sender.lock();
+            if (stateSender && _info.IntraProcess())
+            {
+                stateSender->OnClock(gz::msgs::Convert(_msg.sim()));
+            }
+        };
+        this->dataPtr->node.Subscribe(imuTopicName, imuCb);
         this->dataPtr->node.Subscribe("/world/" +
             gz::transport::TopicUtils::AsValidTopic(this->dataPtr->worldName) +
-            "/clock",
-            &gz::sim::systems::ArduPilotPluginPrivate::ClockCb,
-            this->dataPtr.get());
+            "/clock", clockCb);
 
         // Make sure that the 'imuLink' entity has WorldPose
         // and WorldLinearVelocity components, which we'll need later.
@@ -1683,7 +1700,7 @@ void gz::sim::systems::ArduPilotPlugin::PostUpdate(
                 this->dataPtr->anemometerEntity, _ecm);
         }
     }
-    this->dataPtr->stateSender.OnStep(*state);
+    this->dataPtr->stateSender->OnStep(*state);
 }
 
 /////////////////////////////////////////////////
@@ -1969,7 +1986,7 @@ bool gz::sim::systems::ArduPilotPlugin::ReceiveServoPacket()
     if (recvSize != -1 && (fcuAddress != this->dataPtr->fcu_address ||
         fcuPortOut != this->dataPtr->fcu_port_out))
     {
-        this->dataPtr->stateSender.Locked([&]() {
+        this->dataPtr->stateSender->Locked([&]() {
             this->dataPtr->fcu_address = fcuAddress;
             this->dataPtr->fcu_port_out = fcuPortOut;
         });
@@ -1989,7 +2006,7 @@ bool gz::sim::systems::ArduPilotPlugin::ReceiveServoPacket()
                 if (this->dataPtr->isLockStep)
                 {
                     this->dataPtr->ReportLockStepWait(true);
-                    this->dataPtr->stateSender.Locked(
+                    this->dataPtr->stateSender->Locked(
                         [this]() { this->SendState(); });
                 }
                 else
@@ -2070,7 +2087,7 @@ bool gz::sim::systems::ArduPilotPlugin::ReceiveServoPacket()
         // for lock-step resend last state rather than ignore
         if (this->dataPtr->isLockStep)
         {
-            this->dataPtr->stateSender.Locked(
+            this->dataPtr->stateSender->Locked(
                 [this]() { this->SendState(); });
         }
 
