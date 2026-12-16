@@ -547,6 +547,9 @@ class gz::sim::systems::ArduPilotPluginPrivate
   /// \brief Last sent JSON string, so we can resend if needed.
   public: std::string json_str;
 
+  /// \brief Buffer CreateStateJSON() writes into, kept to reuse its memory.
+  public: rapidjson::StringBuffer jsonBuffer;
+
   /// \brief A copy of the most recently received signal.
   public: int signal{0};
 
@@ -1529,7 +1532,7 @@ void gz::sim::systems::ArduPilotPlugin::PreUpdate(
             // no IMU sample yet: no state
             if (imu)
             {
-                this->dataPtr->json_str = this->CreateStateJSON(state, *imu);
+                this->CreateStateJSON(state, *imu, this->dataPtr->json_str);
                 this->SendState();
             }
         }
@@ -2101,9 +2104,10 @@ void gz::sim::systems::ArduPilotPlugin::UpdateMotorCommands(
 }
 
 /////////////////////////////////////////////////
-std::string gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
+void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
     const ArduPilotStateSnapshot &_state,
-    const ArduPilotImuSample &_imu) const
+    const ArduPilotImuSample &_imu,
+    std::string &_json) const
 {
 
     // it is assumed that the imu orientation conforms to the
@@ -2267,7 +2271,8 @@ std::string gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
     }
 
     // build JSON document
-    rapidjson::StringBuffer s;
+    rapidjson::StringBuffer &s = this->dataPtr->jsonBuffer;
+    s.Clear();
     rapidjson::Writer<rapidjson::StringBuffer> writer(s);
 
     writer.StartObject();
@@ -2356,7 +2361,9 @@ std::string gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
     writer.EndObject();
 
     // get JSON
-    return "\n" + std::string(s.GetString()) + "\n";
+    _json.assign("\n");
+    _json.append(s.GetString(), s.GetSize());
+    _json.push_back('\n');
 }
 
 /////////////////////////////////////////////////

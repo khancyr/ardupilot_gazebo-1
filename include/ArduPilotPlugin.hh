@@ -171,10 +171,12 @@ class GZ_SIM_VISIBLE ArduPilotPlugin:
   private: void UpdateMotorCommands(const std::array<uint16_t, 32> &_pwm);
 
   /// \brief Create the state JSON of a step from its snapshot and an IMU
-  ///        sample
-  private: std::string CreateStateJSON(
+  ///        sample, into _json. Reuses one buffer: call from one thread at
+  ///        a time.
+  private: void CreateStateJSON(
       const ArduPilotStateSnapshot &_state,
-      const ArduPilotImuSample &_imu) const;
+      const ArduPilotImuSample &_imu,
+      std::string &_json) const;
 
   /// \brief Send state to ArduPilot
   private: void SendState() const;
