@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -37,6 +38,7 @@
 #include <utility>
 
 #include <gz/common/Console.hh>
+#include <gz/math/Rand.hh>
 #include <gz/math/Vector3.hh>
 #include <gz/msgs/Utility.hh>
 #include <gz/sim/components/Link.hh>
@@ -54,8 +56,29 @@ namespace
 /// \brief A world with a free floating body spun by a constant torque, so
 ///        the IMU reading changes at every step, and the ArduPilot plugin in
 ///        lock-step on _port.
-std::string WorldSdf(double _imuRate, uint16_t _port)
+std::string WorldSdf(double _imuRate, uint16_t _port, bool _noise = false)
 {
+  const std::string noise = R"(
+                <noise type="gaussian">
+                  <mean>0.01</mean><stddev>0.05</stddev>
+                  <bias_mean>0.001</bias_mean><bias_stddev>0.002</bias_stddev>
+                </noise>)";
+  std::string imu;
+  if (_noise)
+  {
+    imu = "\n          <imu>";
+    for (const char *group : {"angular_velocity", "linear_acceleration"})
+    {
+      imu += std::string("\n            <") + group + ">";
+      for (const char *axis : {"x", "y", "z"})
+      {
+        imu += std::string("\n              <") + axis + ">" + noise +
+            "\n              </" + axis + ">";
+      }
+      imu += std::string("\n            </") + group + ">";
+    }
+    imu += "\n          </imu>";
+  }
   std::ostringstream sdf;
   sdf << R"(<?xml version="1.0"?>
 <sdf version="1.9">
@@ -78,7 +101,7 @@ std::string WorldSdf(double _imuRate, uint16_t _port)
         </inertial>
         <sensor name="imu_sensor" type="imu">
           <always_on>1</always_on>
-          <update_rate>)" << _imuRate << R"(</update_rate>
+          <update_rate>)" << _imuRate << R"(</update_rate>)" << imu << R"(
         </sensor>
       </link>
       <plugin filename="ArduPilotPlugin" name="ArduPilotPlugin">
@@ -113,9 +136,15 @@ int64_t ToNs(double _seconds)
 
 /// \brief Run the world for _iterations steps with a fake ArduPilot SITL that
 ///        sends a servo packet each time it receives a state packet.
-SitlRun RunSitl(double _imuRate, uint16_t _port, int _iterations)
+///        With _noise the IMU has gaussian noise, and the run does not
+///        subscribe to the IMU topic, as with ArduPilot alone.
+SitlRun RunSitl(double _imuRate, uint16_t _port, int _iterations,
+                bool _noise = false)
 {
   SitlRun run;
+
+  // noise comes from gz-math's random generator, seeded at random
+  gz::math::Rand::Seed(1234);
 
   // ctest runs each test case in its own process, maybe in parallel: keep
   // their topics apart
@@ -130,7 +159,7 @@ SitlRun RunSitl(double _imuRate, uint16_t _port, int _iterations)
   dup2(fileno(log), STDERR_FILENO);
 
   gz::sim::ServerConfig config;
-  config.SetSdfString(WorldSdf(_imuRate, _port));
+  config.SetSdfString(WorldSdf(_imuRate, _port, _noise));
   gz::sim::TestFixture fixture(config);
   gz::sim::Entity link{gz::sim::kNullEntity};
   fixture.OnPreUpdate(
@@ -150,7 +179,9 @@ SitlRun RunSitl(double _imuRate, uint16_t _port, int _iterations)
       "/world/imu_sync/model/body/link/base_link/sensor/imu_sensor/imu";
   std::mutex imuMutex;
   gz::transport::Node node;
-  node.Subscribe(imuTopic,
+  if (!_noise)
+  {
+    node.Subscribe(imuTopic,
       std::function<void(const gz::msgs::IMU &)>(
           [&](const gz::msgs::IMU &_msg)
           {
@@ -158,6 +189,7 @@ SitlRun RunSitl(double _imuRate, uint16_t _port, int _iterations)
             run.imu[ToNs(std::chrono::duration<double>(
                 gz::msgs::Convert(_msg.header().stamp())).count())] = _msg;
           }));
+  }
 
   std::atomic<bool> done{false};
   std::thread sitl([&]()
@@ -293,4 +325,30 @@ TEST(ImuSync, Reproducible)
   }
   ASSERT_GT(common, 500);
   EXPECT_EQ(different, 0) << "out of " << common << " common states";
+}
+
+// With IMU noise, two runs from the same seed must send the same state.
+TEST(ImuSync, ReproducibleWithNoise)
+{
+  const auto a = RunSitl(1000.0, 19102, 1000, true);
+  const auto b = RunSitl(1000.0, 19103, 1000, true);
+
+  int common = 0;
+  int different = 0;
+  for (const auto &[stamp, json] : a.json)
+  {
+    const auto other = b.json.find(stamp);
+    if (other == b.json.end())
+    {
+      continue;
+    }
+    ++common;
+    different += json != other->second;
+  }
+  ASSERT_GT(common, 500);
+  EXPECT_EQ(different, 0) << "out of " << common << " common states";
+  // the noise is there: the gyro differs between consecutive states
+  ASSERT_GT(a.json.size(), 2u);
+  EXPECT_NE(JsonImu(a.json.begin()->second).first,
+            JsonImu(std::next(a.json.begin())->second).first);
 }

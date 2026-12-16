@@ -19,12 +19,10 @@
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
 
-#include <gz/msgs/imu.pb.h>
 #include <gz/msgs/laserscan.pb.h>
 
 #include <algorithm>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -32,10 +30,12 @@
 #include <optional>
 #include <string>
 #include <sstream>
+#include <utility>
 #include <vector>
 
 #include <gz/common/SignalHandler.hh>
 #include <gz/msgs/Utility.hh>
+#include <gz/sim/components/AngularVelocity.hh>
 #include <gz/sim/components/CustomSensor.hh>
 #include <gz/sim/components/Imu.hh>
 #include <gz/sim/components/Joint.hh>
@@ -43,6 +43,7 @@
 #include <gz/sim/components/JointPosition.hh>
 #include <gz/sim/components/JointVelocity.hh>
 #include <gz/sim/components/JointVelocityCmd.hh>
+#include <gz/sim/components/LinearAcceleration.hh>
 #include <gz/sim/components/LinearVelocity.hh>
 #include <gz/sim/components/Link.hh>
 #include <gz/sim/components/Name.hh>
@@ -52,6 +53,8 @@
 #include <gz/sim/Model.hh>
 #include <gz/sim/World.hh>
 #include <gz/sim/Util.hh>
+#include <gz/sensors/ImuSensor.hh>
+#include <gz/sensors/SensorFactory.hh>
 #include <gz/math/Filter.hh>
 #include <gz/math/Helpers.hh>
 #include <gz/math/Pose3.hh>
@@ -233,12 +236,6 @@ class gz::sim::systems::ArduPilotPluginPrivate
   /// \brief keep track of controller update sim-time.
   public: std::chrono::steady_clock::duration lastControllerUpdateTime{0};
 
-  /// \brief Sim time of a step whose state is still to be sent to ArduPilot.
-  ///        PostUpdate() sets it and the next PreUpdate() sends the state,
-  ///        once every system (including the IMU) has published that step.
-  public: std::optional<std::chrono::steady_clock::duration>
-      pendingStateTime;
-
   /// \brief Keep track of the time the last servo packet was received.
   public: std::chrono::steady_clock::duration lastServoPacketRecvTime{0};
 
@@ -285,89 +282,22 @@ class gz::sim::systems::ArduPilotPluginPrivate
   /// \brief We need an gz-transport Node to subscribe to IMU data
   public: gz::transport::Node node;
 
-  /// \brief A copy of the most recently received IMU data message
-  public: gz::msgs::IMU imuMsg;
+  /// \brief The IMU sensor entity.
+  public: gz::sim::Entity imuEntity{gz::sim::kNullEntity};
 
-  /// \brief Have we received at least one IMU data message?
-  public: bool imuMsgValid{false};
+  /// \brief The plugin's own model of the IMU sensor, built from its SDF,
+  ///        so with its update rate and noise. PostUpdate() feeds it the
+  ///        same components gz-sim's IMU system does, so the state sent to
+  ///        ArduPilot carries the IMU reading of its own step, without
+  ///        waiting for a message from another thread. It publishes its
+  ///        readings on <sensor>/ardupilot/imu.
+  public: std::unique_ptr<gz::sensors::ImuSensor> imuSensor;
 
-  /// \brief This mutex should be used when accessing imuMsg or imuMsgValid
-  public: std::mutex imuMsgMutex;
-
-  /// \brief This subscriber callback latches the most recently received
-  ///        IMU data message for later use. Messages from other processes are
-  ///        ignored: another simulation on this host and partition, with the
-  ///        same world and model names, publishes on the same topic.
-  public: void ImuCb(const gz::msgs::IMU &_msg,
-                     const gz::transport::MessageInfo &_info)
-  {
-    if (!_info.IntraProcess())
-    {
-      return;
-    }
-    {
-      std::lock_guard<std::mutex> lock(this->imuMsgMutex);
-      if (!imuMsgValid)
-      {
-        // a timeout before the first sample says nothing about the schedule
-        imuWaitDisabled = false;
-      }
-      imuMsg = _msg;
-      imuMsgValid = true;
-    }
-    this->imuCv.notify_all();
-  }
-
-  /// \brief Set when an expected IMU sample did not arrive. The state then
-  ///        uses the latest IMU sample until Reset(), so a sensor that
-  ///        stopped publishing, or one whose schedule imuPeriod does not
-  ///        match, costs a single timeout. Cleared by the first sample if
-  ///        set before it.
-  public: bool imuWaitDisabled{false};
-
-  /// \brief Signalled by ImuCb() when an IMU data message arrives.
-  public: std::condition_variable imuCv;
-
-  /// \brief The IMU sensor update period, zero to update every step.
-  public: std::chrono::steady_clock::duration imuPeriod{0};
-
-  /// \brief Wait until the IMU sample for the step at _simTime has been
-  ///        received, if the sensor publishes one at that step.
-  ///        gz-transport delivers messages on its own thread, so a sample
-  ///        can arrive shortly after the step that published it.
-  public: void WaitForImu(const std::chrono::steady_clock::duration &_simTime)
-  {
-    std::unique_lock<std::mutex> lock(this->imuMsgMutex);
-    if (this->imuWaitDisabled)
-    {
-      return;
-    }
-    const auto received = [&]() {
-      if (!this->imuMsgValid)
-      {
-        return false;
-      }
-      const auto stamp = gz::msgs::Convert(this->imuMsg.header().stamp());
-      return stamp >= _simTime ||
-          !SensorSampleDue(stamp, _simTime, this->imuPeriod);
-    };
-    // The wait is normally well under a millisecond. The timeout is in wall
-    // time, so not tied to the sensor period, and only catches a sample that
-    // never comes.
-    if (!this->imuCv.wait_for(lock, std::chrono::milliseconds(100), received))
-    {
-      this->imuWaitDisabled = true;
-      gzwarn << this->LogPrefix()
-             << "IMU sample for sim time "
-             << std::chrono::duration<double>(_simTime).count()
-             << " s not received, "
-             << (this->imuMsgValid ?
-                 "sending the latest IMU sample from now on. With gz-sensors"
-                 " older than 8.3.0 / 9.3.0 / 10.2.0, use an IMU update rate"
-                 " whose period is a whole number of milliseconds.\n" :
-                 "not waiting for the IMU until its first sample.\n");
-    }
-  }
+  /// \brief Latest IMU sample: angular velocity and linear acceleration in
+  ///        the sensor frame. The sensor's getters return its inputs between
+  ///        samples, so the sample is kept here.
+  public: std::optional<std::pair<gz::math::Vector3d, gz::math::Vector3d>>
+      imuSample;
 
   // Range sensors
 
@@ -435,7 +365,9 @@ class gz::sim::systems::ArduPilotPluginPrivate
   public: void AnemometerCb(const gz::msgs::Vector3d &_msg,
                             const gz::transport::MessageInfo &_info)
   {
-    // see ImuCb()
+    // Messages from other processes are ignored: another simulation on this
+    // host and partition, with the same world and model names, publishes on
+    // the same topic.
     if (!_info.IntraProcess())
     {
       return;
@@ -552,11 +484,6 @@ void gz::sim::systems::ArduPilotPlugin::Reset(const UpdateInfo &/*_info*/,
   }
 
   // the pending state is of a step before the reset
-  this->dataPtr->pendingStateTime.reset();
-  {
-    std::lock_guard<std::mutex> lock(this->dataPtr->imuMsgMutex);
-    this->dataPtr->imuWaitDisabled = false;
-  }
 
   if (!_ecm.EntityHasComponentType(this->dataPtr->imuLink,
       components::WorldPose::typeId))
@@ -1370,13 +1297,12 @@ void gz::sim::systems::ArduPilotPlugin::PreUpdate(
     {
         // Set unconditionally because we're only going to try this once.
         this->dataPtr->imuInitialized = true;
-        std::string imuTopicName;
 
         // The model must contain an imu sensor element:
         //  <sensor name="..." type="imu">
         //
         // Extract the following:
-        //  - Sensor topic name: to subscribe to the imu data
+        //  - Sensor SDF: to model the sensor, with its rate and noise
         //  - Link containing the sensor: to get the pose to transform to
         //    the correct frame for ArduPilot
 
@@ -1426,35 +1352,34 @@ void gz::sim::systems::ArduPilotPlugin::PreUpdate(
             {
                 this->dataPtr->imuLink = parent;
 
-                this->dataPtr->imuPeriod = SensorUpdatePeriod(
-                    _ecm.Component<gz::sim::components::Imu>(imuEntity)
-                        ->Data().UpdateRate());
+                this->dataPtr->imuEntity = imuEntity;
 
-                // Subscribe where the IMU system publishes. It records that
-                // topic in SensorTopic when it creates the sensor, which may
-                // not have happened yet this step. Until then apply its rule:
-                // the sensor's <topic> if set, else its scoped name + "/imu".
-                const auto *topicComp =
-                    _ecm.Component<gz::sim::components::SensorTopic>(
-                        imuEntity);
-                if (topicComp != nullptr && !topicComp->Data().empty())
+                // Model the sensor as gz-sim's IMU system does, publishing
+                // on a topic of its own: the IMU system publishes on the
+                // sensor's topic.
+                sdf::Sensor imuSdf =
+                    _ecm.Component<gz::sim::components::Imu>(imuEntity)
+                        ->Data();
+                imuSdf.SetName(gz::sim::removeParentScope(
+                    gz::sim::scopedName(imuEntity, _ecm, "::", false),
+                    "::"));
+                imuSdf.SetTopic(gz::sim::scopedName(imuEntity, _ecm) +
+                    "/ardupilot/imu");
+                gz::sensors::SensorFactory sensorFactory;
+                this->dataPtr->imuSensor =
+                    sensorFactory.CreateSensor<gz::sensors::ImuSensor>(imuSdf);
+                const auto gravity = this->dataPtr->world.Gravity(_ecm);
+                if (this->dataPtr->imuSensor == nullptr || !gravity)
                 {
-                    imuTopicName = topicComp->Data();
+                    this->dataPtr->imuSensor.reset();
+                    gzerr << this->dataPtr->LogPrefix()
+                          << "Failed to model IMU sensor ["
+                          << this->dataPtr->imuName << "]\n";
                 }
                 else
                 {
-                    imuTopicName = _ecm.Component<gz::sim::components::Imu>(
-                        imuEntity)->Data().Topic();
-                    if (imuTopicName.empty())
-                    {
-                        imuTopicName = gz::sim::scopedName(
-                            imuEntity, _ecm) + "/imu";
-                    }
+                    this->dataPtr->imuSensor->SetGravity(*gravity);
                 }
-
-                gzdbg << this->dataPtr->LogPrefix()
-                      << "Computed IMU topic to be: "
-                    << imuTopicName << std::endl;
             }
             else
             {
@@ -1472,30 +1397,22 @@ void gz::sim::systems::ArduPilotPlugin::PreUpdate(
             return;
         }
 
-        this->dataPtr->node.Subscribe(imuTopicName,
-            &gz::sim::systems::ArduPilotPluginPrivate::ImuCb,
-            this->dataPtr.get());
-
         // Make sure that the 'imuLink' entity has WorldPose
-        // and WorldLinearVelocity components, which we'll need later.
+        // and WorldLinearVelocity components, which we'll need later, and
+        // the IMU sensor the components its model is updated from.
         enableComponent<components::WorldPose>(
             _ecm, this->dataPtr->imuLink, true);
         enableComponent<components::WorldLinearVelocity>(
             _ecm, this->dataPtr->imuLink, true);
+        enableComponent<components::WorldPose>(
+            _ecm, this->dataPtr->imuEntity, true);
+        enableComponent<components::AngularVelocity>(
+            _ecm, this->dataPtr->imuEntity, true);
+        enableComponent<components::LinearAcceleration>(
+            _ecm, this->dataPtr->imuEntity, true);
     }
     else
     {
-        // Send the state of the previous step (see pendingStateTime).
-        if (this->dataPtr->pendingStateTime)
-        {
-            const auto simTime = *this->dataPtr->pendingStateTime;
-            this->dataPtr->pendingStateTime.reset();
-            this->dataPtr->WaitForImu(simTime);
-            this->CreateStateJSON(
-                std::chrono::duration<double>(simTime).count(), _ecm);
-            this->SendState();
-        }
-
         // Update the control surfaces.
         if (!_info.paused && _info.simTime >
             this->dataPtr->lastControllerUpdateTime)
@@ -1542,7 +1459,7 @@ void gz::sim::systems::ArduPilotPlugin::PreUpdate(
 /////////////////////////////////////////////////
 void gz::sim::systems::ArduPilotPlugin::PostUpdate(
     const gz::sim::UpdateInfo &_info,
-    const gz::sim::EntityComponentManager &/*_ecm*/)
+    const gz::sim::EntityComponentManager &_ecm)
 {
     if (!this->dataPtr->configured)
     {
@@ -1551,15 +1468,41 @@ void gz::sim::systems::ArduPilotPlugin::PostUpdate(
 
     std::lock_guard<std::mutex> lock(this->dataPtr->mutex);
 
-    // Mark the new state for sending. Other systems, including the IMU
-    // sensor, publish this step's data from their PostUpdate(), which runs
-    // concurrently with this one, so the state is sent from the next
-    // PreUpdate() instead.
+    // Update the IMU model with this step's motion. gz-sensors applies the
+    // sensor's update rate: between samples it keeps the last reading.
+    if (!_info.paused && this->dataPtr->imuSensor)
+    {
+        const auto *pose = _ecm.Component<gz::sim::components::WorldPose>(
+            this->dataPtr->imuEntity);
+        const auto *angularVel =
+            _ecm.Component<gz::sim::components::AngularVelocity>(
+                this->dataPtr->imuEntity);
+        const auto *linearAccel =
+            _ecm.Component<gz::sim::components::LinearAcceleration>(
+                this->dataPtr->imuEntity);
+        if (pose != nullptr && angularVel != nullptr && linearAccel != nullptr)
+        {
+            this->dataPtr->imuSensor->SetWorldPose(pose->Data());
+            this->dataPtr->imuSensor->SetAngularVelocity(angularVel->Data());
+            this->dataPtr->imuSensor->SetLinearAcceleration(
+                linearAccel->Data());
+            if (this->dataPtr->imuSensor->Update(_info.simTime, false))
+            {
+                this->dataPtr->imuSample = std::make_pair(
+                    this->dataPtr->imuSensor->AngularVelocity(),
+                    this->dataPtr->imuSensor->LinearAcceleration());
+            }
+        }
+    }
+
+    // Send the state of this step.
     if (!_info.paused && _info.simTime > this->dataPtr->lastControllerUpdateTime
         && this->dataPtr->arduPilotOnline)
     {
-        this->dataPtr->pendingStateTime = _info.simTime;
         this->dataPtr->lastControllerUpdateTime = _info.simTime;
+        this->CreateStateJSON(
+            std::chrono::duration<double>(_info.simTime).count(), _ecm);
+        this->SendState();
     }
 }
 
@@ -2049,18 +1992,12 @@ void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
     double _simTime,
     const gz::sim::EntityComponentManager &_ecm) const
 {
-    // Make a local copy of the latest IMU data (it's filled in
-    // on receipt by ImuCb()).
-    gz::msgs::IMU imuMsg;
+    // No IMU sample yet, no state.
+    if (!this->dataPtr->imuSample)
     {
-        std::lock_guard<std::mutex> lock(this->dataPtr->imuMsgMutex);
-        // Wait until we've received a valid message.
-        if (!this->dataPtr->imuMsgValid)
-        {
-            return;
-        }
-        imuMsg = this->dataPtr->imuMsg;
+        return;
     }
+    const auto &[imuAngularVel, imuLinearAccel] = *this->dataPtr->imuSample;
 
     // it is assumed that the imu orientation conforms to the
     // aircraft convention:
@@ -2069,18 +2006,10 @@ void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
     //   z-down
 
     // get linear acceleration
-    gz::math::Vector3d linearAccel{
-        imuMsg.linear_acceleration().x(),
-        imuMsg.linear_acceleration().y(),
-        imuMsg.linear_acceleration().z()
-    };
+    gz::math::Vector3d linearAccel = imuLinearAccel;
 
     // get angular velocity
-    gz::math::Vector3d angularVel{
-        imuMsg.angular_velocity().x(),
-        imuMsg.angular_velocity().y(),
-        imuMsg.angular_velocity().z(),
-    };
+    gz::math::Vector3d angularVel = imuAngularVel;
 
     /*
       Gazebo versus ArduPilot frame conventions

@@ -87,6 +87,7 @@ endif()
 
 # --------------------------------------------------------------------------- #
 find_package(RapidJSON REQUIRED)
+find_package(gz-sensors${GZ_SENSORS_VER} REQUIRED COMPONENTS imu)
 find_package(OpenCV REQUIRED)
 
 pkg_check_modules(GST REQUIRED gstreamer-1.0 gstreamer-app-1.0)
@@ -105,6 +106,7 @@ target_include_directories(ArduPilotPlugin PRIVATE
   include
 )
 target_link_libraries(ArduPilotPlugin PRIVATE
+  gz-sensors${GZ_SENSORS_VER}::imu
   gz-sim${GZ_SIM_VER}::gz-sim${GZ_SIM_VER}
 )
 
@@ -160,25 +162,7 @@ if(BUILD_TESTING)
   if(GTest_FOUND)
     include(GoogleTest)
     enable_testing()
-    find_package(gz-sensors${GZ_SENSORS_VER} REQUIRED COMPONENTS imu)
 
-    add_executable(sensor_schedule_test
-      tests/sensor_schedule_test.cc
-      src/Util.cc
-    )
-    target_include_directories(sensor_schedule_test PRIVATE
-      include
-    )
-    target_link_libraries(sensor_schedule_test PRIVATE
-      GTest::gtest_main
-      gz-sensors${GZ_SENSORS_VER}::imu
-      gz-sim${GZ_SIM_VER}::gz-sim${GZ_SIM_VER}
-    )
-    gtest_discover_tests(sensor_schedule_test
-      PROPERTIES ENVIRONMENT "GZ_PARTITION=sensor_schedule_test"
-    )
-
-    # Runs the plugin in a server with a fake ArduPilot SITL
     add_executable(imu_sync_test
       tests/imu_sync_test.cc
       src/SocketUDP.cc
