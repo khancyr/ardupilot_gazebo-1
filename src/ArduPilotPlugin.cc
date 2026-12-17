@@ -24,6 +24,7 @@
 #include <gz/msgs/laserscan.pb.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <atomic>
 #include <cstdint>
@@ -79,6 +80,8 @@
 // interface takes rng_1 to rng_6.
 constexpr int kRangeSensorIndexMin = 1;
 constexpr int kRangeSensorIndexMax = 6;
+constexpr size_t kRangeSensorSlots =
+    kRangeSensorIndexMax - kRangeSensorIndexMin + 1;
 
 // Register plugin
 GZ_ADD_PLUGIN(gz::sim::systems::ArduPilotPlugin,
@@ -204,9 +207,15 @@ class OnMessageWrapper
 typedef std::shared_ptr<OnMessageWrapper<
     gz::msgs::LaserScan>> RangeOnMessageWrapperPtr;
 
+namespace gz
+{
+namespace sim
+{
+namespace systems
+{
 /////////////////////////////////////////////////
 /// \brief What the state uses from an IMU message.
-struct gz::sim::systems::ArduPilotImuSample
+struct ArduPilotImuSample
 {
   /// \brief Sim time of the sample (the message header stamp).
   std::chrono::steady_clock::duration stamp{0};
@@ -219,9 +228,26 @@ struct gz::sim::systems::ArduPilotImuSample
 };
 
 /////////////////////////////////////////////////
-/// \brief State of a step, read from the ECM in PostUpdate() and sent to
-///        ArduPilot with an IMU sample.
-struct gz::sim::systems::ArduPilotStateSnapshot
+/// \brief How the state is written for ArduPilot, from the plugin's SDF.
+struct ArduPilotJsonFormat
+{
+  /// \brief Transform from model orientation to x-forward and z-down.
+  gz::math::Pose3d modelXYZToAirplaneXForwardZDown{0, 0, 0, GZ_PI, 0, 0};
+
+  /// \brief Transform from world frame to NED frame.
+  gz::math::Pose3d gazeboXYZToNED{0, 0, 0, GZ_PI, 0, 0};
+
+  /// \brief Whether the simulation runs in lock-step with ArduPilot.
+  bool lockStep{false};
+
+  /// \brief Whether ArduPilot must not sync its time to the simulation.
+  bool noTimeSync{true};
+};
+
+/////////////////////////////////////////////////
+/// \brief Everything the state of a step needs but the IMU sample: read in
+///        PostUpdate(), and written as JSON for ArduPilot with that sample.
+struct ArduPilotStateSnapshot
 {
   /// \brief Sim time of the step.
   std::chrono::steady_clock::duration simTime{0};
@@ -234,14 +260,27 @@ struct gz::sim::systems::ArduPilotStateSnapshot
 
   /// \brief World pose of the anemometer, if there is one.
   std::optional<gz::math::Pose3d> wldGToSnsG;
+
+  /// \brief Apparent wind velocity in the anemometer frame, with
+  ///        wldGToSnsG.
+  gz::math::Vector3d windVelSnsG;
+
+  /// \brief Range readings in m, rng_<kRangeSensorIndexMin> first, -1 for an
+  ///        index with no sensor. The first rangeCount are sent.
+  std::array<double, kRangeSensorSlots> ranges{};
+
+  /// \brief Number of range readings sent.
+  size_t rangeCount{0};
+
+  /// \brief Write the state, with _imu, as the JSON ArduPilot reads into
+  ///        _json. _buffer holds the JSON while it is written: pass one kept
+  ///        between calls to reuse its memory.
+  void WriteJson(const ArduPilotImuSample &_imu,
+                 const ArduPilotJsonFormat &_format,
+                 rapidjson::StringBuffer &_buffer,
+                 std::string &_json) const;
 };
 
-namespace gz
-{
-namespace sim
-{
-namespace systems
-{
 /////////////////////////////////////////////////
 /// \brief Sends the state of each step to ArduPilot with the IMU sample of
 ///        that step: the sample stamped with the step's sim time.
@@ -601,11 +640,8 @@ class gz::sim::systems::ArduPilotPluginPrivate
     }
   }
 
-  /// \brief Transform from model orientation to x-forward and z-up
-  public: gz::math::Pose3d modelXYZToAirplaneXForwardZDown;
-
-  /// \brief Transform from world frame to NED frame
-  public: gz::math::Pose3d gazeboXYZToNED;
+  /// \brief How the state is written for ArduPilot.
+  public: ArduPilotJsonFormat jsonFormat;
 
   /// \brief Last received frame rate from the ArduPilot controller
   public: uint16_t fcu_frame_rate{0};
@@ -616,7 +652,8 @@ class gz::sim::systems::ArduPilotPluginPrivate
   /// \brief Last sent JSON string, so we can resend if needed.
   public: std::string json_str;
 
-  /// \brief Buffer CreateStateJSON() writes into, kept to reuse its memory.
+  /// \brief Buffer the state's JSON is written into, kept to reuse its
+  ///        memory.
   public: rapidjson::StringBuffer jsonBuffer;
 
   /// \brief A copy of the most recently received signal.
@@ -729,7 +766,8 @@ void gz::sim::systems::ArduPilotPlugin::Configure(
              << std::chrono::duration<double>(_state.simTime).count()
              << " s: sending states with stale IMU data. Reported once.\n";
     }
-    this->CreateStateJSON(_state, _imu, this->dataPtr->json_str);
+    _state.WriteJson(_imu, this->dataPtr->jsonFormat,
+        this->dataPtr->jsonBuffer, this->dataPtr->json_str);
     this->dataPtr->haveState = true;
     this->SendState();
   });
@@ -759,20 +797,17 @@ void gz::sim::systems::ArduPilotPlugin::Configure(
   // modelXYZToAirplaneXForwardZDown brings us from gazebo model frame:
   // x-forward, y-right, z-down
   // to the aerospace convention: x-forward, y-left, z-up
-  this->dataPtr->modelXYZToAirplaneXForwardZDown =
-    gz::math::Pose3d(0, 0, 0, GZ_PI, 0, 0);
   if (sdfClone->HasElement("modelXYZToAirplaneXForwardZDown"))
   {
-    this->dataPtr->modelXYZToAirplaneXForwardZDown =
+    this->dataPtr->jsonFormat.modelXYZToAirplaneXForwardZDown =
         sdfClone->Get<gz::math::Pose3d>("modelXYZToAirplaneXForwardZDown");
   }
 
   // gazeboXYZToNED: from gazebo model frame: x-forward, y-right, z-down
   // to the aerospace convention: x-forward, y-left, z-up
-  this->dataPtr->gazeboXYZToNED = gz::math::Pose3d(0, 0, 0, GZ_PI, 0, 0);
   if (sdfClone->HasElement("gazeboXYZToNED"))
   {
-    this->dataPtr->gazeboXYZToNED =
+    this->dataPtr->jsonFormat.gazeboXYZToNED =
         sdfClone->Get<gz::math::Pose3d>("gazeboXYZToNED");
   }
 
@@ -806,6 +841,9 @@ void gz::sim::systems::ArduPilotPlugin::Configure(
   // Prevent SITL attempting time-sync (has default: true)
   this->dataPtr->isNoTimeSync =
     sdfClone->Get("no_time_sync", this->dataPtr->isNoTimeSync).first;
+
+  this->dataPtr->jsonFormat.lockStep = this->dataPtr->isLockStep;
+  this->dataPtr->jsonFormat.noTimeSync = this->dataPtr->isNoTimeSync;
 
     this->dataPtr->have32Channels =
     sdfClone->Get("have_32_channels", false).first;
@@ -1730,6 +1768,18 @@ void gz::sim::systems::ArduPilotPlugin::PostUpdate(
                 this->dataPtr->anemometerEntity, _ecm);
         }
     }
+    if (state->wldGToSnsG)
+    {
+        std::lock_guard<std::mutex> lock(this->dataPtr->anemometerMsgMutex);
+        state->windVelSnsG = gz::msgs::Convert(this->dataPtr->anemometerMsg);
+    }
+    {
+        std::lock_guard<std::mutex> lock(this->dataPtr->rangeMsgMutex);
+        state->rangeCount =
+            std::min(kRangeSensorSlots, this->dataPtr->ranges.size());
+        std::copy_n(this->dataPtr->ranges.begin(), state->rangeCount,
+                    state->ranges.begin());
+    }
     this->dataPtr->stateSender->OnStep(*state);
 }
 
@@ -2230,12 +2280,12 @@ void gz::sim::systems::ArduPilotPlugin::UpdateMotorCommands(
 }
 
 /////////////////////////////////////////////////
-void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
-    const ArduPilotStateSnapshot &_state,
+void gz::sim::systems::ArduPilotStateSnapshot::WriteJson(
     const ArduPilotImuSample &_imu,
+    const ArduPilotJsonFormat &_format,
+    rapidjson::StringBuffer &_buffer,
     std::string &_json) const
 {
-
     // it is assumed that the imu orientation conforms to the
     // aircraft convention:
     //   x-forward
@@ -2330,7 +2380,7 @@ void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
 
     // position and orientation transform (Aircraft world to Aircraft body)
     gz::math::Pose3d bdyAToBdyG =
-        this->dataPtr->modelXYZToAirplaneXForwardZDown.Inverse();
+        _format.modelXYZToAirplaneXForwardZDown.Inverse();
 
     /// \todo(srmainwaring) check for error.
     /// The inverse may be incorrect. The error is not evident when using
@@ -2339,20 +2389,20 @@ void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
     /// but is when using the correct transform which is
     ///   <gazeboXYZToNED>0 0 0 GZ_PI 0 GZ_PI/2</gazeboXYZToNED>
     ///
-    gz::math::Pose3d wldAToWldG = this->dataPtr->gazeboXYZToNED.Inverse();
-    // gz::math::Pose3d wldAToWldG = this->dataPtr->gazeboXYZToNED;
+    gz::math::Pose3d wldAToWldG = _format.gazeboXYZToNED.Inverse();
+    // gz::math::Pose3d wldAToWldG = _format.gazeboXYZToNED;
 
-    gz::math::Pose3d wldGToBdyG = _state.wldGToBdyG;
+    gz::math::Pose3d wldGToBdyG = this->wldGToBdyG;
     gz::math::Pose3d wldAToBdyA =
         wldAToWldG * wldGToBdyG * bdyAToBdyG.Inverse();
 
     // velocity transformation
-    gz::math::Vector3d velWldG = _state.velWldG;
+    gz::math::Vector3d velWldG = this->velWldG;
     gz::math::Vector3d velWldA = wldAToWldG.Rot() * velWldG + wldAToWldG.Pos();
 
     // require the duration since sim start in seconds
     double timestamp =
-        std::chrono::duration<double>(_state.simTime).count();
+        std::chrono::duration<double>(this->simTime).count();
 
     // Anemometer
     // AP_WindVane_SITL use apparent wind speed and dir in body frame.
@@ -2361,15 +2411,13 @@ void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
     double windSpdBdyA{0.0};
     double windDirBdyA{0.0};
 
-    if (_state.wldGToSnsG)
+    if (this->wldGToSnsG)
     {
-        std::lock_guard<std::mutex> lock(this->dataPtr->anemometerMsgMutex);
-
         // Anemometer sensors reports apparent wind velocity in sensor frame.
-        auto windVelSnsG = gz::msgs::Convert(this->dataPtr->anemometerMsg);
+        const gz::math::Vector3d &windVelSnsG = this->windVelSnsG;
 
         // sensor pose relative to the world frame
-        const gz::math::Pose3d &wldGToSnsG = *_state.wldGToSnsG;
+        const gz::math::Pose3d &wldGToSnsG = *this->wldGToSnsG;
 
         auto bdyAToWldA = wldAToBdyA.Inverse();
         auto bdyAToSnsG = bdyAToWldA * wldAToWldG * wldGToSnsG;
@@ -2397,7 +2445,7 @@ void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
     }
 
     // build JSON document
-    rapidjson::StringBuffer &s = this->dataPtr->jsonBuffer;
+    rapidjson::StringBuffer &s = _buffer;
     s.Clear();
     rapidjson::Writer<rapidjson::StringBuffer> writer(s);
 
@@ -2446,26 +2494,18 @@ void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
     writer.EndArray();
 
     // Range sensor
+    // rng_<index> for every slot: one per index up to the largest
+    // configured, and slots without a sensor hold -1.
+    for (size_t i = 0; i < this->rangeCount; ++i)
     {
-      // Aquire lock on this->dataPtr->ranges
-      std::lock_guard<std::mutex> lock(this->dataPtr->rangeMsgMutex);
-
-      // rng_<index> for every slot: ranges has one per index up to the
-      // largest configured, and slots without a sensor hold -1.
-      const size_t count = std::min<size_t>(
-          kRangeSensorIndexMax - kRangeSensorIndexMin + 1,
-          this->dataPtr->ranges.size());
-      for (size_t i = 0; i < count; ++i)
-      {
-        const std::string key =
-            "rng_" + std::to_string(static_cast<int>(i) + kRangeSensorIndexMin);
-        writer.Key(key.c_str());
-        writer.Double(this->dataPtr->ranges[i]);
-      }
+      const std::string key =
+          "rng_" + std::to_string(static_cast<int>(i) + kRangeSensorIndexMin);
+      writer.Key(key.c_str());
+      writer.Double(this->ranges[i]);
     }
 
     // Wind sensor
-    if (_state.wldGToSnsG)
+    if (this->wldGToSnsG)
     {
       writer.Key("windvane");
       writer.StartObject();
@@ -2478,11 +2518,11 @@ void gz::sim::systems::ArduPilotPlugin::CreateStateJSON(
 
     // Set no time sync
     writer.Key("no_time_sync");
-    writer.Bool(this->dataPtr->isNoTimeSync);
+    writer.Bool(_format.noTimeSync);
 
     // Set no lockstep
     writer.Key("no_lockstep");
-    writer.Bool(!this->dataPtr->isLockStep);
+    writer.Bool(!_format.lockStep);
 
     writer.EndObject();
 
