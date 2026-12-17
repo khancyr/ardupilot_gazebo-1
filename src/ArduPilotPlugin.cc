@@ -298,21 +298,24 @@ struct ArduPilotStateSnapshot
 /// thread: when the clock arrives, the step's sample, if any, has arrived.
 ///
 /// One mutex guards the sender and is held while a state is sent, so
-/// states are built and sent one at a time, in step order. The sender
+/// states are written and sent one at a time, in step order. The sender
 /// keeps ArduPilot's address and the last state sent, to resend it.
 class ArduPilotStateSender
 {
-  /// \brief Writes the JSON of a state into its last argument, with the
-  ///        sender's mutex held.
-  public: using BuildFn = std::function<void(const ArduPilotStateSnapshot &,
-      const ArduPilotImuSample &, std::string &)>;
-
-  /// \brief Send states on _sock, written by _build. _logPrefix starts
+  /// \brief Send states on _sock, written in _format. _logPrefix starts
   ///        the sender's messages.
   public: ArduPilotStateSender(SocketUDP &_sock, std::string _logPrefix,
-                               BuildFn _build)
-    : sock(_sock), logPrefix(std::move(_logPrefix)), build(std::move(_build))
+                               const ArduPilotJsonFormat &_format)
+    : sock(_sock), logPrefix(std::move(_logPrefix)), format(_format)
   {
+  }
+
+  /// \brief The IMU sensor's update period, to warn of a stale sample.
+  ///        Zero, the default, if it updates every step.
+  public: void SetImuPeriod(const std::chrono::steady_clock::duration &_period)
+  {
+    std::lock_guard<std::mutex> lock(this->mutex);
+    this->imuPeriod = _period;
   }
 
   /// \brief Send the states to ArduPilot at _address:_port, from the main
@@ -404,11 +407,35 @@ class ArduPilotStateSender
     }
     if (!this->stopped)
     {
-      this->build(*this->pending, *this->imu, this->json);
+      this->WarnIfStale(*this->pending, *this->imu);
+      this->pending->WriteJson(*this->imu, this->format, this->buffer,
+                               this->json);
       this->hasState = true;
       this->SendLast();
     }
     this->pending.reset();
+  }
+
+  /// \brief Warn once if _imu is a stale sample for _state. gz-sensors
+  ///        publishes a sample at the first step at or after each multiple
+  ///        of the IMU period, so a sample older than a few periods was
+  ///        missed: the IMU topic is not the sensor's, or messages are
+  ///        dropped. Call with the mutex held.
+  private: void WarnIfStale(const ArduPilotStateSnapshot &_state,
+                            const ArduPilotImuSample &_imu)
+  {
+    const auto imuAge = _state.simTime - _imu.stamp;
+    if (this->staleImuReported || this->imuPeriod.count() <= 0 ||
+        imuAge <= 3 * this->imuPeriod)
+    {
+      return;
+    }
+    this->staleImuReported = true;
+    gzwarn << this->logPrefix << "IMU sample is "
+           << std::chrono::duration<double, std::milli>(imuAge).count()
+           << " ms old at time "
+           << std::chrono::duration<double>(_state.simTime).count()
+           << " s: sending states with stale IMU data. Reported once.\n";
   }
 
   /// \brief Send the last state built, if any. Call with the mutex held.
@@ -446,8 +473,17 @@ class ArduPilotStateSender
   /// \brief Starts the sender's messages.
   private: const std::string logPrefix;
 
-  /// \brief Writes the JSON of a state.
-  private: const BuildFn build;
+  /// \brief How the states are written.
+  private: const ArduPilotJsonFormat format;
+
+  /// \brief Holds the JSON while it is written, kept to reuse its memory.
+  private: rapidjson::StringBuffer buffer;
+
+  /// \brief The IMU sensor's update period, zero if every step.
+  private: std::chrono::steady_clock::duration imuPeriod{0};
+
+  /// \brief Set once a stale IMU sample has been reported.
+  private: bool staleImuReported{false};
 
   /// \brief ArduPilot's address.
   private: std::string address;
@@ -505,14 +541,6 @@ class gz::sim::systems::ArduPilotPluginPrivate
   ///        subscriptions, which hold it weakly, so they cannot reach a
   ///        destroyed plugin.
   public: std::shared_ptr<ArduPilotStateSender> stateSender;
-
-  /// \brief Update period of the IMU sensor, zero if it updates every step.
-  ///        Set before subscribing to the IMU.
-  public: std::chrono::steady_clock::duration imuPeriod{0};
-
-  /// \brief Set once a state was sent with a stale IMU sample. Accessed
-  ///        with the state sender's mutex held.
-  public: bool staleImuReported{false};
 
   /// \brief Keep track of the time the last servo packet was received.
   public: std::chrono::steady_clock::duration lastServoPacketRecvTime{0};
@@ -695,8 +723,6 @@ class gz::sim::systems::ArduPilotPluginPrivate
     }
   }
 
-  /// \brief How the state is written for ArduPilot.
-  public: ArduPilotJsonFormat jsonFormat;
 
   /// \brief Last received frame rate from the ArduPilot controller
   public: uint16_t fcu_frame_rate{0};
@@ -704,9 +730,6 @@ class gz::sim::systems::ArduPilotPluginPrivate
   /// \brief Last received frame count from the ArduPilot controller
   public: uint32_t fcu_frame_count{UINT32_MAX};
 
-  /// \brief Buffer the state's JSON is written into, kept to reuse its
-  ///        memory.
-  public: rapidjson::StringBuffer jsonBuffer;
 
   /// \brief A copy of the most recently received signal.
   public: int signal{0};
@@ -803,6 +826,9 @@ void gz::sim::systems::ArduPilotPlugin::Configure(
   // Make a clone so that we can call non-const methods
   sdf::ElementPtr sdfClone = _sdf->Clone();
 
+  // How the states are written for ArduPilot
+  ArduPilotJsonFormat jsonFormat;
+
   this->dataPtr->model = gz::sim::Model(_entity);
   if (!this->dataPtr->model.Valid(_ecm))
   {
@@ -830,7 +856,7 @@ void gz::sim::systems::ArduPilotPlugin::Configure(
   // to the aerospace convention: x-forward, y-left, z-up
   if (sdfClone->HasElement("modelXYZToAirplaneXForwardZDown"))
   {
-    this->dataPtr->jsonFormat.modelXYZToAirplaneXForwardZDown =
+    jsonFormat.modelXYZToAirplaneXForwardZDown =
         sdfClone->Get<gz::math::Pose3d>("modelXYZToAirplaneXForwardZDown");
   }
 
@@ -838,7 +864,7 @@ void gz::sim::systems::ArduPilotPlugin::Configure(
   // to the aerospace convention: x-forward, y-left, z-up
   if (sdfClone->HasElement("gazeboXYZToNED"))
   {
-    this->dataPtr->jsonFormat.gazeboXYZToNED =
+    jsonFormat.gazeboXYZToNED =
         sdfClone->Get<gz::math::Pose3d>("gazeboXYZToNED");
   }
 
@@ -873,8 +899,8 @@ void gz::sim::systems::ArduPilotPlugin::Configure(
   this->dataPtr->isNoTimeSync =
     sdfClone->Get("no_time_sync", this->dataPtr->isNoTimeSync).first;
 
-  this->dataPtr->jsonFormat.lockStep = this->dataPtr->isLockStep;
-  this->dataPtr->jsonFormat.noTimeSync = this->dataPtr->isNoTimeSync;
+  jsonFormat.lockStep = this->dataPtr->isLockStep;
+  jsonFormat.noTimeSync = this->dataPtr->isNoTimeSync;
 
     this->dataPtr->have32Channels =
     sdfClone->Get("have_32_channels", false).first;
@@ -888,28 +914,7 @@ void gz::sim::systems::ArduPilotPlugin::Configure(
 
   // Sends the states to ArduPilot (see ArduPilotStateSender).
   this->dataPtr->stateSender = std::make_shared<ArduPilotStateSender>(
-      this->dataPtr->sock, this->dataPtr->LogPrefix(),
-      [this](const ArduPilotStateSnapshot &_state,
-             const ArduPilotImuSample &_imu, std::string &_json)
-  {
-    // gz-sensors publishes a sample at the first step at or after each
-    // multiple of the IMU period, so a sample older than a few periods was
-    // missed: the IMU topic is not the sensor's, or messages are dropped.
-    const auto imuAge = _state.simTime - _imu.stamp;
-    const auto imuPeriod = this->dataPtr->imuPeriod;
-    if (!this->dataPtr->staleImuReported &&
-        imuPeriod.count() > 0 && imuAge > 3 * imuPeriod)
-    {
-      this->dataPtr->staleImuReported = true;
-      gzwarn << this->dataPtr->LogPrefix() << "IMU sample is "
-             << std::chrono::duration<double, std::milli>(imuAge).count()
-             << " ms old at time "
-             << std::chrono::duration<double>(_state.simTime).count()
-             << " s: sending states with stale IMU data. Reported once.\n";
-    }
-    _state.WriteJson(_imu, this->dataPtr->jsonFormat,
-        this->dataPtr->jsonBuffer, _json);
-  });
+      this->dataPtr->sock, this->dataPtr->LogPrefix(), jsonFormat);
 
   this->dataPtr->configured = true;
 
@@ -1648,9 +1653,10 @@ void gz::sim::systems::ArduPilotPlugin::PreUpdate(
                     gz::sim::components::Imu>(imuEntity)->Data().UpdateRate();
                 if (imuRate > 0.0)
                 {
-                    this->dataPtr->imuPeriod = std::chrono::duration_cast<
-                        std::chrono::steady_clock::duration>(
-                            std::chrono::duration<double>(1.0 / imuRate));
+                    this->dataPtr->stateSender->SetImuPeriod(
+                        std::chrono::duration_cast<
+                            std::chrono::steady_clock::duration>(
+                            std::chrono::duration<double>(1.0 / imuRate)));
                 }
 
                 // Subscribe where the IMU system publishes. It records that
