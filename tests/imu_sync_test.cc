@@ -358,7 +358,7 @@ TEST_P(ImuSync, WorldReset)
 }
 
 INSTANTIATE_TEST_SUITE_P(Rates, ImuSync,
-    ::testing::Values(250.0, 1000.0, 2000.0),
+    ::testing::Values(250.0, 300.0, 400.0, 1000.0, 2000.0),
     [](const ::testing::TestParamInfo<double> &_info)
     {
       return std::to_string(static_cast<int>(_info.param)) + "Hz";

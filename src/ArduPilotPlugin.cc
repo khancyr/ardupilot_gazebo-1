@@ -290,10 +290,12 @@ struct ArduPilotStateSnapshot
 /// and gz-transport delivers it on its delivery thread through OnImu().
 /// Whichever comes second sends the state, while the step completes.
 ///
-/// The IMU need not publish at every step. When it published none, the
-/// world clock of the next iteration (OnClock()) sends the state with the
-/// latest sample. gz-sim publishes the clock at the start of each
-/// iteration, after every PostUpdate() of the previous one, and
+/// The IMU need not publish at every step. When it publishes none, the
+/// state is sent with the latest sample: at once from PostUpdate() when
+/// the IMU period shows that no sample can be stamped with the step's time
+/// (see NoSampleAt()), else by the world clock of the next iteration
+/// (OnClock()). gz-sim publishes the clock at the start
+/// of each iteration, after every PostUpdate() of the previous one, and
 /// gz-transport delivers a process's messages in publish order, on one
 /// thread: when the clock arrives, the step's sample, if any, has arrived.
 ///
@@ -401,7 +403,8 @@ class ArduPilotStateSender
     {
       return;
     }
-    if (!_fence && this->imu->stamp != this->pending->simTime)
+    if (!_fence && this->imu->stamp != this->pending->simTime &&
+        !this->NoSampleAt(this->pending->simTime))
     {
       return;
     }
@@ -436,6 +439,29 @@ class ArduPilotStateSender
            << " ms old at time "
            << std::chrono::duration<double>(_state.simTime).count()
            << " s: sending states with stale IMU data. Reported once.\n";
+  }
+
+  /// \brief Whether the IMU publishes no sample stamped _simTime, known
+  ///        from the latest sample and the IMU period. Call with the mutex
+  ///        held.
+  ///
+  /// gz-sensors publishes a sample at the first step at or after each
+  /// multiple of the IMU period, or, before gz-sensors 8.3.0, one period
+  /// after the last sample. Either way, after a sample stamped S no sample
+  /// is stamped before the multiple of the period that follows S, whether
+  /// or not the samples after S have been delivered yet. The period is
+  /// truncated to whole nanoseconds, which only moves that bound earlier:
+  /// a state is never sent here before its own sample.
+  private: bool NoSampleAt(
+      const std::chrono::steady_clock::duration &_simTime) const
+  {
+    if (this->imuPeriod.count() <= 0 || this->imu->stamp > _simTime)
+    {
+      return false;
+    }
+    const auto nextSample =
+        (this->imu->stamp / this->imuPeriod + 1) * this->imuPeriod;
+    return _simTime < nextSample;
   }
 
   /// \brief Send the last state built, if any. Call with the mutex held.
