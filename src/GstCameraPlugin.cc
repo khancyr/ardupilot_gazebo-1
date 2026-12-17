@@ -22,7 +22,9 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -49,6 +51,12 @@ namespace sim {
 inline namespace GZ_SIM_VERSION_NAMESPACE {
 namespace systems {
 
+// Video goes to kVideoPort, the port ground stations listen on by default.
+// For the vehicle of ArduPilot SITL instance n it goes to
+// kVideoPort + kPortStride * n, with the stride SITL uses for its own ports.
+constexpr int kVideoPort = 5600;
+constexpr int kPortStride = 10;
+
 //////////////////////////////////////////////////
 
 class GstCameraPlugin::Impl {
@@ -73,7 +81,7 @@ class GstCameraPlugin::Impl {
     }
 
     std::string udpHost{"127.0.0.1"};
-    int udpPort{5600};
+    int udpPort{kVideoPort};
     bool useRtmpPipeline{false};
     std::string rtmpLocation;
     bool useBasicPipeline{false};
@@ -171,6 +179,37 @@ void GstCameraPlugin::Configure(
     if (_sdf->HasElement("udp_port"))
     {
         impl->udpPort = _sdf->Get<int>("udp_port");
+    }
+
+    // The vehicle's ArduPilot SITL instance n: like the ArduPilot plugin's
+    // port, the default video port moves to kVideoPort + kPortStride * n,
+    // and a port set to another value stays.
+    const int instance = _sdf->Get<int>("instance", 0).first;
+    if (instance < 0)
+    {
+        gzerr << impl->LogPrefix() << "<instance> " << instance
+              << " is negative, using 0.\n";
+    }
+    else if (instance > 0 && impl->udpPort == kVideoPort)
+    {
+        const int64_t port =
+            static_cast<int64_t>(kVideoPort) + kPortStride * instance;
+        if (port > std::numeric_limits<uint16_t>::max())
+        {
+            gzerr << impl->LogPrefix() << "<instance> " << instance
+                  << " gives video port " << port
+                  << ", above 65535: keeping " << impl->udpPort << ".\n";
+        }
+        else
+        {
+            impl->udpPort = static_cast<int>(port);
+        }
+    }
+    else if (instance > 0)
+    {
+        gzmsg << impl->LogPrefix() << "<udp_port> " << impl->udpPort
+              << " is not the default " << kVideoPort << ": <instance> "
+              << instance << " does not change it.\n";
     }
     gzmsg << impl->LogPrefix() << "streaming video to "
           << impl->udpHost << ":"

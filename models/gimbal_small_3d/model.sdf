@@ -216,6 +216,9 @@
             filename="GstCameraPlugin">
           <udp_host>127.0.0.1</udp_host>
           <udp_port>5600</udp_port>
+          <!-- ArduPilot SITL instance (sim_vehicle.py -I<n>) of the vehicle:
+               stream to <udp_port> + 10 * n when <udp_port> is 5600 -->
+          <instance>0</instance>
           <use_basic_pipeline>true</use_basic_pipeline>
           <use_cuda>false</use_cuda>
         </plugin>
