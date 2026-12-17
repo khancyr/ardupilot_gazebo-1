@@ -167,9 +167,6 @@ class GZ_SIM_VISIBLE ArduPilotPlugin:
   /// \brief Update the motor commands given servo PWM values
   private: void UpdateMotorCommands(const std::array<uint16_t, 32> &_pwm);
 
-  /// \brief Send state to ArduPilot
-  private: void SendState() const;
-
   /// \brief Initialise flight dynamics model socket
   private: bool InitSockets(sdf::ElementPtr _sdf) const;
 

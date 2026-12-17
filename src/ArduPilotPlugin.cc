@@ -298,18 +298,44 @@ struct ArduPilotStateSnapshot
 /// thread: when the clock arrives, the step's sample, if any, has arrived.
 ///
 /// One mutex guards the sender and is held while a state is sent, so
-/// states are built and sent one at a time, in step order.
+/// states are built and sent one at a time, in step order. The sender
+/// keeps ArduPilot's address and the last state sent, to resend it.
 class ArduPilotStateSender
 {
-  /// \brief Builds and sends a state, with the sender's mutex held.
-  public: using SendFn = std::function<void(const ArduPilotStateSnapshot &,
-      const ArduPilotImuSample &)>;
+  /// \brief Writes the JSON of a state into its last argument, with the
+  ///        sender's mutex held.
+  public: using BuildFn = std::function<void(const ArduPilotStateSnapshot &,
+      const ArduPilotImuSample &, std::string &)>;
 
-  /// \brief Set the function that builds and sends a state.
-  public: void SetSend(SendFn _send)
+  /// \brief Send states on _sock, written by _build. _logPrefix starts
+  ///        the sender's messages.
+  public: ArduPilotStateSender(SocketUDP &_sock, std::string _logPrefix,
+                               BuildFn _build)
+    : sock(_sock), logPrefix(std::move(_logPrefix)), build(std::move(_build))
+  {
+  }
+
+  /// \brief Send the states to ArduPilot at _address:_port, from the main
+  ///        thread when a servo packet comes from a new address.
+  public: void SetAddress(const std::string &_address, uint16_t _port)
   {
     std::lock_guard<std::mutex> lock(this->mutex);
-    this->send = std::move(_send);
+    this->address = _address;
+    this->port = _port;
+  }
+
+  /// \brief Send the last state again, from the main thread when ArduPilot
+  ///        resent a servo frame or stopped answering.
+  public: void Resend()
+  {
+    std::lock_guard<std::mutex> lock(this->mutex);
+    this->SendLast();
+  }
+
+  /// \brief Whether a state has been sent.
+  public: bool HasState() const
+  {
+    return this->hasState;
   }
 
   /// \brief The state of a step, from PostUpdate().
@@ -356,15 +382,7 @@ class ArduPilotStateSender
   {
     std::lock_guard<std::mutex> lock(this->mutex);
     this->pending.reset();
-    this->send = nullptr;
-  }
-
-  /// \brief Run _fn with the mutex held, so that no state is sent meanwhile.
-  public: template <typename Fn>
-  void Locked(Fn &&_fn)
-  {
-    std::lock_guard<std::mutex> lock(this->mutex);
-    _fn();
+    this->stopped = true;
   }
 
   /// \brief Send the pending state if its IMU sample is in, or with the
@@ -384,11 +402,33 @@ class ArduPilotStateSender
     {
       return;
     }
-    if (this->send)
+    if (!this->stopped)
     {
-      this->send(*this->pending, *this->imu);
+      this->build(*this->pending, *this->imu, this->json);
+      this->hasState = true;
+      this->SendLast();
     }
     this->pending.reset();
+  }
+
+  /// \brief Send the last state built, if any. Call with the mutex held.
+  private: void SendLast()
+  {
+    // No state yet (no IMU message received): an empty datagram is not a
+    // state, and ArduPilot reads it as nothing at all.
+    if (this->stopped || this->json.empty())
+    {
+      return;
+    }
+#if DEBUG_JSON_IO
+    auto bytes_sent =
+#endif
+    this->sock.sendto(this->json.c_str(), this->json.size(),
+                      this->address.c_str(), this->port);
+#if DEBUG_JSON_IO
+    gzdbg << this->logPrefix << "sent " << bytes_sent << " bytes to "
+          << this->address << ":" << this->port << "\n";
+#endif
   }
 
   /// \brief Guards all members, held while sending.
@@ -400,8 +440,29 @@ class ArduPilotStateSender
   /// \brief Latest IMU sample.
   private: std::optional<ArduPilotImuSample> imu;
 
-  /// \brief Builds and sends a state.
-  private: SendFn send;
+  /// \brief Socket the states are sent on.
+  private: SocketUDP &sock;
+
+  /// \brief Starts the sender's messages.
+  private: const std::string logPrefix;
+
+  /// \brief Writes the JSON of a state.
+  private: const BuildFn build;
+
+  /// \brief ArduPilot's address.
+  private: std::string address;
+
+  /// \brief ArduPilot's port.
+  private: uint16_t port{0};
+
+  /// \brief JSON of the last state sent.
+  private: std::string json;
+
+  /// \brief Set once a state has been sent.
+  private: std::atomic<bool> hasState{false};
+
+  /// \brief Set by Stop(): send nothing more.
+  private: bool stopped{false};
 };
 }  // namespace systems
 }  // namespace sim
@@ -439,14 +500,11 @@ class gz::sim::systems::ArduPilotPluginPrivate
   /// \brief keep track of controller update sim-time.
   public: std::chrono::steady_clock::duration lastControllerUpdateTime{0};
 
-  /// \brief Sends each step's state with the IMU sample of that step.
-  ///        Shared with the IMU and clock subscriptions, which hold it
-  ///        weakly, so they cannot reach a destroyed plugin.
-  public: std::shared_ptr<ArduPilotStateSender> stateSender{
-      std::make_shared<ArduPilotStateSender>()};
-
-  /// \brief Set once a state has been sent.
-  public: std::atomic<bool> haveState{false};
+  /// \brief Sends each step's state with the IMU sample of that step, made
+  ///        at the end of Configure(). Shared with the IMU and clock
+  ///        subscriptions, which hold it weakly, so they cannot reach a
+  ///        destroyed plugin.
+  public: std::shared_ptr<ArduPilotStateSender> stateSender;
 
   /// \brief Update period of the IMU sensor, zero if it updates every step.
   ///        Set before subscribing to the IMU.
@@ -468,16 +526,13 @@ class gz::sim::systems::ArduPilotPluginPrivate
   /// \brief The address for the flight dynamics model (i.e. this plugin)
   public: std::string fdm_address{"127.0.0.1"};
 
-  /// \brief The address for the SITL flight controller - auto detected.
-  ///        Written by the main thread with the state sender's mutex held,
-  ///        read by threads sending the state with it held.
+  /// \brief The address for the SITL flight controller - auto detected
   public: std::string fcu_address;
 
   /// \brief The port for the flight dynamics model
   public: uint16_t fdm_port_in{9002};
 
-  /// \brief The port for the SITL flight controller - auto detected.
-  ///        Guarded as fcu_address.
+  /// \brief The port for the SITL flight controller - auto detected
   public: uint16_t fcu_port_out{0};
 
   /// \brief The name of the IMU sensor
@@ -649,9 +704,6 @@ class gz::sim::systems::ArduPilotPluginPrivate
   /// \brief Last received frame count from the ArduPilot controller
   public: uint32_t fcu_frame_count{UINT32_MAX};
 
-  /// \brief Last sent JSON string, so we can resend if needed.
-  public: std::string json_str;
-
   /// \brief Buffer the state's JSON is written into, kept to reuse its
   ///        memory.
   public: rapidjson::StringBuffer jsonBuffer;
@@ -681,7 +733,10 @@ gz::sim::systems::ArduPilotPlugin::~ArduPilotPlugin()
 {
   // The state sender sends from gz-transport's delivery thread: stop it,
   // and wait for a send in progress, before the plugin goes.
-  this->dataPtr->stateSender->Stop();
+  if (this->dataPtr->stateSender)
+  {
+    this->dataPtr->stateSender->Stop();
+  }
 }
 
 /////////////////////////////////////////////////
@@ -747,30 +802,6 @@ void gz::sim::systems::ArduPilotPlugin::Configure(
 {
   // Make a clone so that we can call non-const methods
   sdf::ElementPtr sdfClone = _sdf->Clone();
-
-  this->dataPtr->stateSender->SetSend([this](
-      const ArduPilotStateSnapshot &_state, const ArduPilotImuSample &_imu)
-  {
-    // gz-sensors publishes a sample at the first step at or after each
-    // multiple of the IMU period, so a sample older than a few periods was
-    // missed: the IMU topic is not the sensor's, or messages are dropped.
-    const auto imuAge = _state.simTime - _imu.stamp;
-    const auto imuPeriod = this->dataPtr->imuPeriod;
-    if (!this->dataPtr->staleImuReported &&
-        imuPeriod.count() > 0 && imuAge > 3 * imuPeriod)
-    {
-      this->dataPtr->staleImuReported = true;
-      gzwarn << this->dataPtr->LogPrefix() << "IMU sample is "
-             << std::chrono::duration<double, std::milli>(imuAge).count()
-             << " ms old at time "
-             << std::chrono::duration<double>(_state.simTime).count()
-             << " s: sending states with stale IMU data. Reported once.\n";
-    }
-    _state.WriteJson(_imu, this->dataPtr->jsonFormat,
-        this->dataPtr->jsonBuffer, this->dataPtr->json_str);
-    this->dataPtr->haveState = true;
-    this->SendState();
-  });
 
   this->dataPtr->model = gz::sim::Model(_entity);
   if (!this->dataPtr->model.Valid(_ecm))
@@ -854,6 +885,31 @@ void gz::sim::systems::ArduPilotPlugin::Configure(
         &gz::sim::systems::ArduPilotPluginPrivate::OnSignal,
         this->dataPtr.get(),
         std::placeholders::_1));
+
+  // Sends the states to ArduPilot (see ArduPilotStateSender).
+  this->dataPtr->stateSender = std::make_shared<ArduPilotStateSender>(
+      this->dataPtr->sock, this->dataPtr->LogPrefix(),
+      [this](const ArduPilotStateSnapshot &_state,
+             const ArduPilotImuSample &_imu, std::string &_json)
+  {
+    // gz-sensors publishes a sample at the first step at or after each
+    // multiple of the IMU period, so a sample older than a few periods was
+    // missed: the IMU topic is not the sensor's, or messages are dropped.
+    const auto imuAge = _state.simTime - _imu.stamp;
+    const auto imuPeriod = this->dataPtr->imuPeriod;
+    if (!this->dataPtr->staleImuReported &&
+        imuPeriod.count() > 0 && imuAge > 3 * imuPeriod)
+    {
+      this->dataPtr->staleImuReported = true;
+      gzwarn << this->dataPtr->LogPrefix() << "IMU sample is "
+             << std::chrono::duration<double, std::milli>(imuAge).count()
+             << " ms old at time "
+             << std::chrono::duration<double>(_state.simTime).count()
+             << " s: sending states with stale IMU data. Reported once.\n";
+    }
+    _state.WriteJson(_imu, this->dataPtr->jsonFormat,
+        this->dataPtr->jsonBuffer, _json);
+  });
 
   this->dataPtr->configured = true;
 
@@ -1699,7 +1755,7 @@ void gz::sim::systems::ArduPilotPlugin::PreUpdate(
                 // forever.
                 while (!this->ReceiveServoPacket() &&
                     this->dataPtr->arduPilotOnline &&
-                    this->dataPtr->haveState)
+                    this->dataPtr->stateSender->HasState())
                 {
                     // SIGNINT should interrupt this loop.
                     if (this->dataPtr->signal != 0)
@@ -2028,9 +2084,9 @@ bool gz::sim::systems::ArduPilotPlugin::ReceiveServoPacket()
     uint32_t pkt_frame_count{0};
     std::array<uint16_t, 32> pkt_pwm;
     ssize_t recvSize{-1};
-    // ArduPilotStateSender sends the state from other threads, reading
-    // ArduPilot's address with its mutex held: receive into a copy, and
-    // store a new address with that mutex held.
+    // ArduPilotStateSender sends the state from other threads, to its own
+    // copy of ArduPilot's address: receive into a copy, and pass a new
+    // address on to the sender.
     std::string fcuAddress = this->dataPtr->fcu_address;
     uint16_t fcuPortOut = this->dataPtr->fcu_port_out;
     if (this->dataPtr->have32Channels)
@@ -2066,10 +2122,9 @@ bool gz::sim::systems::ArduPilotPlugin::ReceiveServoPacket()
     if (recvSize != -1 && (fcuAddress != this->dataPtr->fcu_address ||
         fcuPortOut != this->dataPtr->fcu_port_out))
     {
-        this->dataPtr->stateSender->Locked([&]() {
-            this->dataPtr->fcu_address = fcuAddress;
-            this->dataPtr->fcu_port_out = fcuPortOut;
-        });
+        this->dataPtr->fcu_address = fcuAddress;
+        this->dataPtr->fcu_port_out = fcuPortOut;
+        this->dataPtr->stateSender->SetAddress(fcuAddress, fcuPortOut);
     }
 
     // didn't receive a packet, increment timeout count if online, then return
@@ -2086,8 +2141,7 @@ bool gz::sim::systems::ArduPilotPlugin::ReceiveServoPacket()
                 if (this->dataPtr->isLockStep)
                 {
                     this->dataPtr->ReportLockStepWait(true);
-                    this->dataPtr->stateSender->Locked(
-                        [this]() { this->SendState(); });
+                    this->dataPtr->stateSender->Resend();
                 }
                 else
                 {
@@ -2167,8 +2221,7 @@ bool gz::sim::systems::ArduPilotPlugin::ReceiveServoPacket()
         // for lock-step resend last state rather than ignore
         if (this->dataPtr->isLockStep)
         {
-            this->dataPtr->stateSender->Locked(
-                [this]() { this->SendState(); });
+            this->dataPtr->stateSender->Resend();
         }
 
         return false;
@@ -2530,31 +2583,4 @@ void gz::sim::systems::ArduPilotStateSnapshot::WriteJson(
     _json.assign("\n");
     _json.append(s.GetString(), s.GetSize());
     _json.push_back('\n');
-}
-
-/////////////////////////////////////////////////
-void gz::sim::systems::ArduPilotPlugin::SendState() const
-{
-    // No state yet (no IMU message received): an empty datagram is not a
-    // state, and ArduPilot reads it as nothing at all.
-    if (this->dataPtr->json_str.empty())
-    {
-        return;
-    }
-#if DEBUG_JSON_IO
-    auto bytes_sent =
-#endif
-    this->dataPtr->sock.sendto(
-        this->dataPtr->json_str.c_str(),
-        this->dataPtr->json_str.size(),
-        this->dataPtr->fcu_address.c_str(),
-        this->dataPtr->fcu_port_out);
-
-#if DEBUG_JSON_IO
-    gzdbg << this->dataPtr->LogPrefix()
-          << "sent " << bytes_sent <<  " bytes to "
-        << this->dataPtr->fcu_address << ":"
-        << this->dataPtr->fcu_port_out << "\n"
-        << "frame_count: " << this->dataPtr->fcu_frame_count << "\n";
-#endif
 }
