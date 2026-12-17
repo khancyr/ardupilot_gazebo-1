@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -74,6 +75,12 @@
 // interface takes rng_1 to rng_6.
 constexpr int kRangeSensorIndexMin = 1;
 constexpr int kRangeSensorIndexMax = 6;
+
+// ArduPilot SITL sends servo packets to kSitlPort, and instance n
+// (sim_vehicle.py -I<n>) to kSitlPort + kSitlPortStride * n: SIM_OUT_PORT
+// and the -I option in ArduPilot's libraries/AP_HAL_SITL/SITL_cmdline.cpp.
+constexpr uint32_t kSitlPort = 9002;
+constexpr uint32_t kSitlPortStride = 10;
 
 // Register plugin
 GZ_ADD_PLUGIN(gz::sim::systems::ArduPilotPlugin,
@@ -1480,8 +1487,31 @@ bool gz::sim::systems::ArduPilotPlugin::InitSockets(sdf::ElementPtr _sdf) const
     this->dataPtr->fdm_address =
         _sdf->Get("fdm_addr", static_cast<std::string>("127.0.0.1")).first;
 
-    this->dataPtr->fdm_port_in = static_cast<uint16_t>(
-        _sdf->Get("fdm_port_in", static_cast<uint32_t>(9002)).first);
+    // ArduPilot SITL instance n (sim_vehicle.py -I<n>) sends to port
+    // kSitlPort + kSitlPortStride * n unless given another port
+    // (--sim-port-out): offset the default port the same way.
+    const uint32_t port = _sdf->Get("fdm_port_in", kSitlPort).first;
+    const uint32_t instance = _sdf->Get("instance", 0u).first;
+    uint32_t portForInstance = port;
+    if (instance > 0 && port == kSitlPort)
+    {
+        portForInstance = port + kSitlPortStride * instance;
+    }
+    else if (instance > 0)
+    {
+        gzmsg << this->dataPtr->LogPrefix() << "<fdm_port_in> " << port
+              << " is not the default " << kSitlPort << ": <instance> "
+              << instance << " does not change it, as ArduPilot keeps"
+              << " a port given with --sim-port-out.\n";
+    }
+    if (portForInstance > std::numeric_limits<uint16_t>::max())
+    {
+        gzerr << this->dataPtr->LogPrefix() << "<instance> " << instance
+              << " gives port " << portForInstance
+              << ", above 65535: aborting plugin.\n";
+        return false;
+    }
+    this->dataPtr->fdm_port_in = static_cast<uint16_t>(portForInstance);
 
     // output port configuration is automatic
     if (_sdf->HasElement("listen_addr")) {

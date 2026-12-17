@@ -189,6 +189,9 @@
       <!-- Port settings -->
       <fdm_addr>127.0.0.1</fdm_addr>
       <fdm_port_in>9002</fdm_port_in>
+      <!-- ArduPilot SITL instance (sim_vehicle.py -I<n>): listen on
+           <fdm_port_in> + 10 * n when <fdm_port_in> is 9002 -->
+      <instance>0</instance>
       <connectionTimeoutMaxCount>5</connectionTimeoutMaxCount>
       <lock_step>1</lock_step>
       <no_time_sync>1</no_time_sync>
