@@ -1,0 +1,22 @@
+# Tune of zephyr_with_advanced_lift_drag, on top of zephyr-aerobatics.parm.
+# Holds the path of the aerobatic figures closer without stalling. Found by
+# flying the figures of demos/zephyr_aerobatics over and over.
+
+# Stiffer and quicker pitch rate controller
+PTCH_RATE_P      0.40
+PTCH_RATE_D      0.010
+PTCH_RATE_FF     0.23
+PTCH_RATE_FLTT   20
+
+# More damping on the way back to the path. The position gain stays low: with
+# no rudder the aircraft can end up a few metres to the side, which becomes a
+# pull or a push once it is banked. This wing stalls sooner than LiftDrag's
+# when pushed: gains of 6 and above stalled it in the half Cuban eight.
+AEROM_ERR_COR_P  2.5
+AEROM_ERR_COR_D  5
+
+# Quicker rolls into and out of inverted flight
+AEROM_ENTRY_RATE 360
+
+# Keep the speed up over the top and in descents, away from the stall
+AEROM_THR_MIN    60

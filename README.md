@@ -223,6 +223,13 @@ greater than one:
 MANUAL> param set SIM_SPEEDUP 10
 ```
 
+#### Aerobatics
+
+The `zephyr_with_advanced_lift_drag` model is the same aircraft with the
+`AdvancedLiftDrag` plugin. The [Zephyr aerobatics demo](demos/zephyr_aerobatics)
+flies it alone, or in formation with `zephyr_with_ardupilot` to compare the
+two plugins.
+
 ### 3. Streaming camera video
 
 Images from camera sensors may be streamed with GStreamer using

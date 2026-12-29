@@ -1,0 +1,67 @@
+# Zephyr with scripted aerobatics, on top of gazebo-zephyr.parm.
+# Used for both zephyr_with_ardupilot and zephyr_with_advanced_lift_drag.
+
+# Scripting, for plane_aerobatics.lua
+SCR_ENABLE       1
+SCR_HEAP_SIZE    350000
+SCR_VM_I_COUNT   400000
+
+# State from the simulation: compare the aircraft, not the estimators
+AHRS_EKF_TYPE    10
+
+# Speeds [m/s]
+AIRSPEED_CRUISE  16
+AIRSPEED_MIN     10
+AIRSPEED_MAX     20
+
+THR_MAX          100
+TRIM_THROTTLE    40
+ACRO_LOCKING     2
+ACRO_ROLL_RATE   360
+NAVL1_PERIOD     12
+ROLL_LIMIT_DEG   60
+
+# The servo travel of the model's control channels, both ways around 1500
+SERVO1_MIN       1100
+SERVO1_MAX       1900
+SERVO1_TRIM      1500
+SERVO2_MIN       1100
+SERVO2_MAX       1900
+SERVO2_TRIM      1500
+SERVO3_MIN       1100
+SERVO3_MAX       1900
+SERVO3_TRIM      1100
+ARSPD_TYPE       2
+ARSPD_PIN        1
+ARSPD_USE        1
+
+WP_RADIUS        10
+SCHED_LOOP_RATE  200
+
+# Rate controllers, for the full elevon travel in roll or in pitch
+MIXING_GAIN      1.0
+RLL_RATE_P       0.06
+RLL_RATE_I       0.10
+RLL_RATE_D       0.001
+RLL_RATE_FF      0.10
+RLL_RATE_FLTT    10
+PTCH_RATE_P      0.15
+PTCH_RATE_I      0.40
+PTCH_RATE_D      0.004
+PTCH_RATE_FF     0.20
+PTCH_RATE_FLTT   10
+RLL2SRV_TCONST   0.35
+RLL2SRV_ACCEL    0
+PTCH2SRV_TCONST  0.35
+PTCH2SRV_ACCEL   0
+KFF_RDDRMIX      0
+
+# plane_aerobatics.lua. The Zephyr has no rudder.
+AEROM_KE_RUDD    0
+# Dual aircraft: keep two aircraft in sync along the schedule
+AEROM_OPTIONS    4
+AEROM_TS_SPDMAX  2
+# A Split-S loses more height than the default allows
+AEROM_ALT_ABORT  60
+# Roll quickly through knife edge, into and out of inverted flight
+AEROM_ENTRY_RATE 240
