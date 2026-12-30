@@ -286,7 +286,7 @@ class Aircraft:
 
 
 def gz_service(name, request, message):
-    """Call a service of the Gazebo window, without waiting for it."""
+    """Call a service of Gazebo, without waiting for it."""
     subprocess.Popen(
         ["gz", "service", "-s", name, "--reqtype", f"gz.msgs.{message}",
          "--reptype", "gz.msgs.Boolean", "--timeout", "3000",
@@ -354,6 +354,8 @@ class Demo:
         self.side_view = args.gui and args.view == "side"
         self.trail = args.gui and (args.trails or args.view == "side")
         self.starts, self.view = [], None
+        self.world = world[:-len(".sdf")]
+        self.pace = args.speedup if args.gui else None
         self.trails, self.pieces = {}, 0
         try:
             for i, (name, lane) in enumerate(aircraft):
@@ -361,7 +363,7 @@ class Demo:
             for a in self.aircraft:
                 a.others = [b for b in self.aircraft if b is not a]
                 a.connect()
-            topic = f"/world/{world[:-len('.sdf')]}/dynamic_pose/info"
+            topic = f"/world/{self.world}/dynamic_pose/info"
             self.recorder = subprocess.Popen(
                 ["gz", "topic", "-e", "--json-output", "-t", topic],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
@@ -480,6 +482,11 @@ class Demo:
         # Each must have finished starting, which one may do well after the other
         if not self.wait(60, lambda a: a.time > 6):
             raise RuntimeError("SITL did not start")
+        if self.pace:
+            # The world runs as fast as it can, and ArduPilot follows it
+            gz_service(f"/world/{self.world}/set_physics",
+                       f"max_step_size: 0.001, real_time_factor: {self.pace}",
+                       "Physics")
         for a in self.aircraft:
             a.set_script_params()
             a.send_mission(mission)

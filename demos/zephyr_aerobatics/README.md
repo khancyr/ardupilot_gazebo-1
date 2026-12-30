@@ -34,7 +34,7 @@ Then, from this directory:
 
 ## The view
 
-With `--gui` you are the pilot: you stand beside the runway, follow the
+With `--gui` the demo runs at real speed and you are the pilot: you stand beside the runway, follow the
 aircraft with your eyes, and the view zooms to keep them about the same size.
 This is the `PilotView` plugin of this repository. In the bottom right corner
 of the window, *Zoom* shows more or less of the sky around the aircraft, and
@@ -54,7 +54,8 @@ gz sim -r --gui-config my_view.config my_world.sdf
 By default both aircraft have the same gains, so that what differs is the
 plugin. `--tune own` gives the `AdvancedLiftDrag` Zephyr its own, from
 `config/zephyr-aerobatics-advanced.parm`, which follow the figures closer.
-That is the default when it flies alone.
+That is the default when it flies alone. The two tight loops at the end stay
+at the limit of its wing: it still misses them in about one flight out of five.
 
 ## How they stay together
 
