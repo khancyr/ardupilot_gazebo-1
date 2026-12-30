@@ -31,6 +31,9 @@ if("$ENV{GZ_VERSION}" STREQUAL "harmonic" OR NOT DEFINED "ENV{GZ_VERSION}")
   gz_find_package(gz-sim8 REQUIRED)
   set(GZ_SIM_VER ${gz-sim8_VERSION_MAJOR})
 
+  find_package(gz-gui8 QUIET)
+  set(GZ_GUI_VER 8)
+
   message(STATUS "Compiling against Gazebo Harmonic")
 elseif("$ENV{GZ_VERSION}" STREQUAL "ionic")
   # Ionic
@@ -45,6 +48,9 @@ elseif("$ENV{GZ_VERSION}" STREQUAL "ionic")
 
   gz_find_package(gz-sim9 REQUIRED)
   set(GZ_SIM_VER ${gz-sim9_VERSION_MAJOR})
+
+  find_package(gz-gui9 QUIET)
+  set(GZ_GUI_VER 9)
 
   message(STATUS "Compiling against Gazebo Ionic")
 elseif("$ENV{GZ_VERSION}" STREQUAL "jetty")
@@ -61,6 +67,9 @@ elseif("$ENV{GZ_VERSION}" STREQUAL "jetty")
   gz_find_package(gz-sim REQUIRED)
   set(GZ_SIM_VER "")
 
+  find_package(gz-gui QUIET)
+  set(GZ_GUI_VER "")
+
   message(STATUS "Compiling against Gazebo Jetty")
 elseif("$ENV{GZ_VERSION}" STREQUAL "garden")
   # Garden
@@ -75,6 +84,9 @@ elseif("$ENV{GZ_VERSION}" STREQUAL "garden")
 
   gz_find_package(gz-sim7 REQUIRED)
   set(GZ_SIM_VER ${gz-sim7_VERSION_MAJOR})
+
+  find_package(gz-gui7 QUIET)
+  set(GZ_GUI_VER 7)
 
   message(STATUS "Compiling against Gazebo Garden")
 else()
@@ -147,14 +159,42 @@ target_link_libraries(GstCameraPlugin PRIVATE
   ${GST_LINK_LIBRARIES}
 )
 
+# Plugin of the Gazebo window, which is optional.
+if(TARGET gz-gui${GZ_GUI_VER}::gz-gui${GZ_GUI_VER})
+  # Let Qt's moc read .hh headers
+  if(POLICY CMP0100)
+    cmake_policy(SET CMP0100 NEW)
+  endif()
+  add_library(PilotView
+    SHARED
+    include/PilotView.hh
+    src/PilotView.cc
+    src/PilotView.qrc
+  )
+  set_target_properties(PilotView PROPERTIES AUTOMOC ON AUTORCC ON)
+  target_include_directories(PilotView PRIVATE
+    include
+  )
+  target_link_libraries(PilotView PRIVATE
+    gz-common${GZ_COMMON_VER}::gz-common${GZ_COMMON_VER}
+    gz-gui${GZ_GUI_VER}::gz-gui${GZ_GUI_VER}
+    gz-rendering${GZ_RENDERING_VER}::gz-rendering${GZ_RENDERING_VER}
+  )
+  set(GUI_PLUGINS PilotView)
+else()
+  message(STATUS "gz-gui not found, PilotView will not be built")
+endif()
+
 # --------------------------------------------------------------------------- #
 # Compiler warnings.
 
-foreach(target ArduPilotPlugin ParachutePlugin CameraZoomPlugin GstCameraPlugin)
+foreach(target ArduPilotPlugin ParachutePlugin CameraZoomPlugin GstCameraPlugin
+    ${GUI_PLUGINS})
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(${target} PRIVATE -Wall -Wextra)
   endif()
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  # Not PilotView: Qt's generated code has useless casts
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT target STREQUAL "PilotView")
     target_compile_options(${target} PRIVATE -Wuseless-cast)
   endif()
 endforeach()
@@ -168,6 +208,7 @@ install(
   ParachutePlugin
   CameraZoomPlugin
   GstCameraPlugin
+  ${GUI_PLUGINS}
   DESTINATION lib/${PROJECT_NAME}
 )
 
