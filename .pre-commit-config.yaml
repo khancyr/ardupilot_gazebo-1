@@ -15,6 +15,8 @@ repos:
       - id: check-merge-conflict
       - id: check-yaml
       - id: check-xml
+        # Layouts of the Gazebo window have no root element
+        exclude: ^config/pilot_view\.config$
         files: \.(sdf|config|xml)$
         types: [file]
       - id: end-of-file-fixer

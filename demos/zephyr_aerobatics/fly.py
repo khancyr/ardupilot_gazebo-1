@@ -337,6 +337,13 @@ class Demo:
         command = ["gz", "sim", "-r", "-v3"]
         if not args.gui:
             command.append("-s")
+        elif args.view == "pilot":
+            command += ["--gui-config",
+                        os.path.join(REPO, "config", "pilot_view.config")]
+            # PilotView is built beside the other plugins
+            env["GZ_GUI_PLUGIN_PATH"] = os.pathsep.join(filter(None, [
+                env.get("GZ_SIM_SYSTEM_PLUGIN_PATH"),
+                env.get("GZ_GUI_PLUGIN_PATH")]))
         command += [*args.gz_arg, os.path.join(REPO, "worlds", world)]
         with open(os.path.join(args.out, "gz.log"), "w",
                   encoding="utf-8") as log:
@@ -344,7 +351,9 @@ class Demo:
                 command, env=env, stdout=log, stderr=log,
                 start_new_session=True)
         self.aircraft, self.recorder = [], None
-        self.gui, self.starts, self.view = args.gui, [], None
+        self.side_view = args.gui and args.view == "side"
+        self.trail = args.gui and (args.trails or args.view == "side")
+        self.starts, self.view = [], None
         self.trails, self.pieces = {}, 0
         try:
             for i, (name, lane) in enumerate(aircraft):
@@ -388,8 +397,9 @@ class Demo:
             if abreast and clock.time - last_check > 0.5:
                 last_check = clock.time
                 self.stay_abreast()
-                if self.gui:
+                if self.side_view:
                     self.move_camera()
+                if self.trail:
                     self.draw_trails()
             time.sleep(0.001)
         return until is None
@@ -467,7 +477,9 @@ class Demo:
     def fly(self, height):
         """Take off, fly the figures, and print how it went."""
         mission, self.starts = plan(height)
-        self.wait(6)
+        # Each must have finished starting, which one may do well after the other
+        if not self.wait(60, lambda a: a.time > 6):
+            raise RuntimeError("SITL did not start")
         for a in self.aircraft:
             a.set_script_params()
             a.send_mission(mission)
@@ -529,6 +541,12 @@ def main():
     parser.add_argument("--height", type=float, default=100.0, metavar="M")
     parser.add_argument("--gui", action="store_true",
                         help="open Gazebo and run at real time")
+    parser.add_argument(
+        "--view", choices=("pilot", "side"), default="pilot",
+        help="with --gui, watch from the ground beside the runway as a pilot "
+        "does (default), or from beside each figure, with trails")
+    parser.add_argument("--trails", action="store_true",
+                        help="draw the path of the aircraft in every view")
     parser.add_argument("--speedup", type=float, help="simulation speed")
     parser.add_argument("--out", default="zephyr_aerobatics_out")
     parser.add_argument("--param-file", action="append", default=[],

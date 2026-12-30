@@ -29,9 +29,27 @@ Then, from this directory:
 ```
 
 `fly.py` starts and stops everything. It finds ArduPilot in `~/ardupilot`,
-`$ARDUPILOT_HOME` or `--ardupilot`. With `--gui`, the camera waits beside each
-figure and each aircraft draws its path. `compare.py` prints a table and
-writes `figures.png`, `speed.png` and `figures.csv`.
+`$ARDUPILOT_HOME` or `--ardupilot`. `compare.py` prints a table and writes
+`figures.png`, `speed.png` and `figures.csv`.
+
+## The view
+
+With `--gui` you are the pilot: you stand beside the runway, follow the
+aircraft with your eyes, and the view zooms to keep them about the same size.
+This is the `PilotView` plugin of this repository. In the bottom right corner
+of the window, *Zoom* shows more or less of the sky around the aircraft, and
+*Watch from the ground* frees the camera. `--height 60` flies lower and closer.
+
+`--view side` moves the camera beside each figure instead, and draws the path
+of each aircraft. `--trails` draws the paths in the pilot's view too.
+
+To use it with another world or vehicle, copy `config/pilot_view.config`,
+change its `<target>` and `<position>`, and:
+
+```bash
+export GZ_GUI_PLUGIN_PATH=$GZ_SIM_SYSTEM_PLUGIN_PATH
+gz sim -r --gui-config my_view.config my_world.sdf
+```
 
 By default both aircraft have the same gains, so that what differs is the
 plugin. `--tune own` gives the `AdvancedLiftDrag` Zephyr its own, from
