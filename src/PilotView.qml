@@ -3,6 +3,10 @@ import QtQuick.Controls 2.1
 import QtQuick.Layouts 1.3
 
 ColumnLayout {
+  // The plugin: gz-gui 10 (Jetty) adds the underscore to its name
+  readonly property var pilot:
+      typeof _PilotView !== "undefined" ? _PilotView : PilotView
+
   Layout.minimumWidth: 250
   Layout.minimumHeight: 100
   anchors.fill: parent
@@ -10,12 +14,12 @@ ColumnLayout {
 
   CheckBox {
     text: qsTr("Watch from the ground")
-    checked: PilotView.active
-    onToggled: PilotView.active = checked
+    checked: pilot.active
+    onToggled: pilot.active = checked
   }
 
   RowLayout {
-    enabled: PilotView.active
+    enabled: pilot.active
     Label {
       text: qsTr("Zoom")
       Layout.leftMargin: 10
@@ -25,8 +29,8 @@ ColumnLayout {
       // To the right, a narrower view: closer
       from: -100
       to: -8
-      value: -PilotView.width
-      onMoved: PilotView.width = -value
+      value: -pilot.width
+      onMoved: pilot.width = -value
     }
   }
 }
