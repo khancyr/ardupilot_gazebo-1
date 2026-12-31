@@ -230,6 +230,21 @@ The `zephyr_with_advanced_lift_drag` model is the same aircraft with the
 flies it alone, or in formation with `zephyr_with_ardupilot` to compare the
 two plugins.
 
+### CMAC airfield
+
+`iris_cmac.sdf` and `zephyr_cmac.sdf` put the same vehicles on the field of the
+Canberra Model Aircraft Club, the default location of ArduPilot SITL. The
+runway is where ArduPilot's map shows it: vehicles start on its centreline, 10 m
+from its south end, heading 353.
+
+```bash
+gz sim -v4 -r iris_cmac.sdf
+```
+
+The layout comes from the airfield made for RealFlight in
+[ArduPilot/SITL_Models](https://github.com/ArduPilot/SITL_Models). To change it,
+edit and run `models/cmac_airfield/generate.py`.
+
 ### 3. Streaming camera video
 
 Images from camera sensors may be streamed with GStreamer using
