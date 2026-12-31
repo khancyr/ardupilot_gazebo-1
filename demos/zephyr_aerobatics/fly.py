@@ -32,15 +32,16 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 APPLET = "libraries/AP_Scripting/applets/Aerobatics/FixedWing"
 
 # World origin, the home of every aircraft: ArduPilot adds the position in the
-# world that the plugin sends.
-LAT, LON, ALT = -35.363262, 149.165237, 584
-WORLDS = {  # world file, and per aircraft its name and its lane, m east
+# world that the plugin sends. This is on the runway of CMAC.
+LAT, LON, ALT = -35.363261, 149.165230, 584
+RUNWAY = math.radians(353)
+WORLDS = {  # world file, and per aircraft its name and its lane, m to the right
     "comparison": (
         "zephyr_lift_drag_comparison.sdf",
         (("classic", -4.0), ("advanced", 4.0))),
     "advanced": (
         "zephyr_advanced_lift_drag_runway.sdf", (("advanced", 0.0),)),
-    "classic": ("zephyr_runway.sdf", (("classic", 0.0),)),
+    "classic": ("zephyr_cmac.sdf", (("classic", 0.0),)),
 }
 NAMES = {"classic": "ardupilot", "advanced": "advanced_lift_drag"}
 COLORS = {"classic": (0.85, 0.35, 0.19), "advanced": (0.09, 0.37, 0.65)}
@@ -58,7 +59,9 @@ FIGURES = [  # name, number, arguments, m forward, reverses, m up
     ("Split-S", 16, (18,), 0, True, -36),
     ("Two tight loops", 2, (4, 0, 2), 0, False, 0),
 ]
-START_NORTH = 0.0
+# The show, from the aircraft's home, m along the runway and to its right: in
+# front of the pilots' box, beyond the runway and never over the pilots.
+START, SHOW_LINE = -190.0, -90.0
 WAYPOINT, NAV_SCRIPT_TIME = 16, 42702  # mission commands
 SPEED = 16.0
 QUIET = (
@@ -101,32 +104,44 @@ def stop(process):
             time.sleep(0.1)
 
 
+def to_runway(east, north):
+    """Turn a position of the world into m along the runway and to its right."""
+    return (east * math.sin(RUNWAY) + north * math.cos(RUNWAY),
+            east * math.cos(RUNWAY) - north * math.sin(RUNWAY))
+
+
+def from_runway(along, right):
+    """Turn m along the runway and to its right into m east and north."""
+    return (along * math.sin(RUNWAY) + right * math.cos(RUNWAY),
+            along * math.cos(RUNWAY) - right * math.sin(RUNWAY))
+
+
 def plan(height):
     """
-    Return the mission, (command, parameters, m north, m up) items, and where
-    to look to see each figure: its item, m north and m up.
+    Return the mission, (command, parameters, m along the runway, m up) items,
+    and where to look to see each figure: its item, m along and m up.
 
-    The aircraft line up northbound, then fly each figure between straight
-    legs, on which the autopilot lines them up again.
+    The aircraft line up in the direction of the runway, then fly each figure
+    between straight legs, on which the autopilot lines them up again.
     """
-    north, way = START_NORTH, 1
+    along, way = START, 1
     items = [(WAYPOINT, (0, 0, 0, 0), 0, 0)]
-    items += [(WAYPOINT, (0, 0, 0, 0), north - d, height)
+    items += [(WAYPOINT, (0, 0, 0, 0), along - d, height)
               for d in (450, 200, 0)]
     starts = []
     for _, number, figure_args, length, reverses, climb in FIGURES:
         # Seen from the side, a figure is mostly above its start
         middle = height + (climb / 2 if climb < 0 else 14)
-        starts.append((len(items), north + 8 * way, middle))
+        starts.append((len(items), along + 8 * way, middle))
         items.append((NAV_SCRIPT_TIME,
                       (number, 40, *figure_args, 0, 0, 0)[:6], 0, 0))
-        north += way * length
+        along += way * length
         height += climb
         way = -way if reverses else way
-        items += [(WAYPOINT, (0, 0, 0, 0), north + way * d, height)
+        items += [(WAYPOINT, (0, 0, 0, 0), along + way * d, height)
                   for d in (80, 260)]
-        north += way * 260
-    items.append((WAYPOINT, (0, 0, 0, 0), north + way * 1500, height))
+        along += way * 260
+    items.append((WAYPOINT, (0, 0, 0, 0), along + way * 1500, height))
     return items, starts
 
 
@@ -137,8 +152,8 @@ class Aircraft:
         self.name, self.lane, self.sysid = name, lane, instance + 1
         self.others = []
         self.rc = [1500, 1500, 1100, 1500]
-        self.time, self.height, self.north, self.speed = 0.0, 0.0, 0.0, 0.0
-        self.item, self.velocity_north, self.armed = 0, 0.0, False
+        self.time, self.height, self.along, self.speed = 0.0, 0.0, 0.0, 0.0
+        self.item, self.velocity_along, self.armed = 0, 0.0, False
         self.texts, self.errors = [], []
         self.dir = os.path.join(args.out, name)
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -221,8 +236,8 @@ class Aircraft:
                 self.item = msg.seq
             elif kind == "LOCAL_POSITION_NED":
                 self.time = msg.time_boot_ms / 1000.0
-                self.north, self.height = msg.x, -msg.z
-                self.velocity_north = msg.vx
+                self.along, self.height = to_runway(msg.y, msg.x)[0], -msg.z
+                self.velocity_along = to_runway(msg.vy, msg.vx)[0]
             elif kind == "NAMED_VALUE_FLOAT" and msg.name == "PERR":
                 self.errors.append(msg.value)
             elif kind == "NAMED_VALUE_FLOAT" and msg.name == "PATHT":
@@ -255,7 +270,6 @@ class Aircraft:
 
     def send_mission(self, items):
         """Send the mission of plan() in this aircraft's lane."""
-        east = self.lane / (111412.84 * math.cos(math.radians(LAT)))
         self.link.mav.mission_count_send(self.sysid, 1, len(items))
         while True:
             msg = self.link.recv_match(
@@ -267,12 +281,14 @@ class Aircraft:
                 if msg.type != 0:
                     raise RuntimeError(f"{self.name}: mission error {msg}")
                 return
-            command, params, n, alt = items[msg.seq]
+            command, params, along, alt = items[msg.seq]
             # NAV_SCRIPT_TIME has its third and fourth arguments in x and y
             x, y = 0, 0
             if command == WAYPOINT:
-                x = int((LAT + n / 110940.0) * 1e7)
-                y = int((LON + east) * 1e7)
+                east, north = from_runway(along, SHOW_LINE + self.lane)
+                x = int((LAT + north / 110940.0) * 1e7)
+                y = int((LON + east / (111412.84 * math.cos(
+                    math.radians(LAT)))) * 1e7)
             elif len(params) > 4:
                 x, y = int(params[4]), int(params[5])
             self.link.mav.mission_item_int_send(
@@ -416,8 +432,8 @@ class Demo:
         a, b = self.aircraft
         ahead = 0.0
         if a.item == b.item:
-            ahead = b.north - a.north
-            if a.velocity_north > 0:
+            ahead = b.along - a.along
+            if a.velocity_along > 0:
                 ahead = -ahead
         elif abs(a.item - b.item) == 1:
             ahead = math.copysign(20.0, a.item - b.item)
@@ -435,13 +451,17 @@ class Demo:
         to it while the aircraft are on the leg before.
         """
         item = self.aircraft[0].item
-        for start, north, up in self.starts:
+        # Looking to the right of the runway
+        turn = (math.pi * 2 - RUNWAY) / 2
+        for start, along, up in self.starts:
             if item == start - 1 and self.view != start:
                 self.view = start
+                x, y = from_runway(along, SHOW_LINE - 36)
                 gz_service(
                     "/gui/move_to/pose",
-                    f"pose: {{position: {{x: -36, y: {north}, z: {up}}}, "
-                    "orientation: {w: 1}}", "GUICamera")
+                    f"pose: {{position: {{x: {x}, y: {y}, z: {up}}}, "
+                    f"orientation: {{z: {math.sin(turn)}, "
+                    f"w: {math.cos(turn)}}}}}", "GUICamera")
 
     def draw_trails(self):
         """Draw the last seconds of each path in the Gazebo window."""
@@ -545,13 +565,16 @@ def main():
         help="gains of the AdvancedLiftDrag Zephyr: the same as the other's, "
         "to compare the plugins (default in the comparison world), or its "
         "own, to follow the figures more closely (default alone)")
-    parser.add_argument("--height", type=float, default=100.0, metavar="M")
+    parser.add_argument(
+        "--height", type=float, default=60.0, metavar="M",
+        help="of the first figure (default: %(default)s, which keeps the show "
+        "under the 122 m allowed at CMAC)")
     parser.add_argument("--gui", action="store_true",
                         help="open Gazebo and run at real time")
     parser.add_argument(
         "--view", choices=("pilot", "side"), default="pilot",
-        help="with --gui, watch from the ground beside the runway as a pilot "
-        "does (default), or from beside each figure, with trails")
+        help="with --gui, watch from the pilots' box as a pilot does "
+        "(default), or from beside each figure, with trails")
     parser.add_argument("--trails", action="store_true",
                         help="draw the path of the aircraft in every view")
     parser.add_argument("--speedup", type=float, help="simulation speed")

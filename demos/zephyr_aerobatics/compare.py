@@ -18,7 +18,7 @@ import matplotlib
 import numpy as np
 from pymavlink import mavutil
 
-from fly import FIGURES
+from fly import FIGURES, to_runway
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
@@ -205,8 +205,9 @@ def plot_figures(flown, poses, path):
             part = data[(data[:, 0] >= f["gz_start"] - 1)
                         & (data[:, 0] <= f["gz_end"] + 1)]
             begin = np.argmin(np.abs(part[:, 0] - f["gz_start"]))
-            forward = part[:, 2] - part[begin, 2]
-            if part[begin, 2] < part[0, 2]:
+            along, _ = to_runway(part[:, 1], part[:, 2])
+            forward = along - along[begin]
+            if along[begin] < along[0]:
                 forward = -forward
             ax.plot(forward, part[:, 3] - part[begin, 3], color=color,
                     ls=style, lw=1.8, label=label)

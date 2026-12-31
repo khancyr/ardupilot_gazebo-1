@@ -34,11 +34,15 @@ Then, from this directory:
 
 ## The view
 
-With `--gui` the demo runs at real speed and you are the pilot: you stand beside the runway, follow the
-aircraft with your eyes, and the view zooms to keep them about the same size.
-This is the `PilotView` plugin of this repository. In the bottom right corner
-of the window, *Zoom* shows more or less of the sky around the aircraft, and
-*Watch from the ground* frees the camera. `--height 60` flies lower and closer.
+The show takes place at CMAC, the airfield where ArduPilot SITL starts by
+default (`models/cmac_airfield`). The aircraft take off from its runway and fly
+90 m beyond it, in front of the pilots and under the 122 m allowed there.
+
+With `--gui` the demo runs at real speed and you are the pilot: you stand in the
+pilots' box, follow the aircraft with your eyes, and the view zooms to keep them
+about the same size. This is the `PilotView` plugin of this repository. In the
+bottom right corner of the window, *Zoom* shows more or less of the sky around
+the aircraft, and *Watch from the ground* frees the camera.
 
 `--view side` moves the camera beside each figure instead, and draws the path
 of each aircraft. `--trails` draws the paths in the pilot's view too.
