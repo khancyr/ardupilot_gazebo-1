@@ -115,7 +115,10 @@ def draw_ground():
 
     # The same grass as around, to the same place
     tile = round(GRASS_TILE / RESOLUTION)
-    grass = np.asarray(Image.open(GRASS).convert("RGB").resize((tile, tile)))
+    source = Image.open(GRASS).convert("RGB")
+    source.resize((1024, 1024), Image.LANCZOS).save(
+        os.path.join(TEXTURES, "grass.jpg"), quality=85)
+    grass = np.asarray(source.resize((tile, tile)))
     x, y = model(along, across)
     picture = grass[(np.floor(-x / RESOLUTION).astype(int)) % tile,
                     (np.floor(-y / RESOLUTION).astype(int)) % tile]
@@ -317,7 +320,7 @@ def cylinder(radius, length):
 
 def mesh(name):
     """Geometry of a mesh."""
-    return f"<mesh><uri>model://cmac_airfield/meshes/{name}.obj</uri></mesh>"
+    return f"<mesh><uri>meshes/{name}.obj</uri></mesh>"
 
 
 def ellipsoid(x, y, z):
@@ -335,11 +338,8 @@ def write_model():
             f"{AREA[3] - AREA[2]:g} {AREA[1] - AREA[0]:g}</size></plane>",
             (*middle, 0), white, (0, 0, -90), texture="field.jpg",
             shadow=False)
-    sdf.add("grass", mesh("ground"), (*HOME, 0), white, shadow=False)
-    sdf.parts[-1] = sdf.parts[-1].replace(
-        "</material>", "<pbr><metal><albedo_map>model://runway/materials/"
-        "textures/Grass004_2K_Color.jpg</albedo_map><roughness>0.9"
-        "</roughness><metalness>0</metalness></metal></pbr></material>")
+    sdf.add("grass", mesh("ground"), (*HOME, 0), white, texture="grass.jpg",
+            shadow=False)
     sdf.add("slopes", mesh("slopes"), (*HOME, 0), (0.42, 0.38, 0.24),
             shadow=False)
     sdf.add("hills", mesh("hills"), (*HOME, 0), (0.16, 0.21, 0.17),
