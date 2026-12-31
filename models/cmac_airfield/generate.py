@@ -242,8 +242,8 @@ def write_hills_mesh(name, distance, scale, bumps):
     normals = []
     for angle, height in zip(np.radians(angles), heights):
         for r, z in ((distance, -5.0),
-                     (distance * 1.25, distance * 1.25
-                      * math.tan(math.radians(max(height, 0.15))))):
+                     (distance * 1.2, distance * 1.2
+                      * math.tan(math.radians(max(height, 0.15))) + 1.6)):
             x, y = model(r * math.cos(angle), r * math.sin(angle))
             lines.append(f"v {x:.1f} {y:.1f} {z:.1f}")
         normals.append(
@@ -427,8 +427,9 @@ def main():
     draw_ground()
     draw_sign()
     write_ground_mesh()
-    write_hills_mesh("slopes", 1800.0, 0.45, 0.03)
-    write_hills_mesh("hills", 3000.0, 1.0, 0.12)
+    # Closer than they are: the Gazebo window shows nothing beyond 1000 m
+    write_hills_mesh("slopes", 700.0, 0.45, 0.03)
+    write_hills_mesh("hills", 780.0, 1.0, 0.12)
     write_model()
 
 
