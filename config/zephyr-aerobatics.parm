@@ -65,3 +65,7 @@ AEROM_TS_SPDMAX  2
 AEROM_ALT_ABORT  60
 # Roll quickly through knife edge, into and out of inverted flight
 AEROM_ENTRY_RATE 240
+
+# Standing on its tail, the Zephyr trembles a little: its two accelerometers,
+# read at different times, then differ for a moment by more than the usual 0.75
+ARMING_ACCTHRESH 3
