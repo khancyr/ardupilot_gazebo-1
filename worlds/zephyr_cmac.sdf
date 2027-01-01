@@ -28,7 +28,7 @@
       <sky></sky>
     </scene>
 
-    <!-- The default location of ArduPilot SITL, heading 353 -->
+    <!-- The default location of ArduPilot SITL -->
     <spherical_coordinates>
       <latitude_deg>-35.363261</latitude_deg>
       <longitude_deg>149.165230</longitude_deg>
@@ -53,12 +53,12 @@
 
     <include>
       <uri>model://cmac_airfield</uri>
-      <pose degrees="true">0 0 0 0 0 97</pose>
+      <pose degrees="true">0 0 0 0 0 95.9</pose>
     </include>
 
     <include>
       <uri>model://zephyr_with_ardupilot</uri>
-      <pose degrees="true">0 0 0.422 -90 0 7</pose>
+      <pose degrees="true">0 0 0.422 -90 0 6</pose>
     </include>
 
   </world>
