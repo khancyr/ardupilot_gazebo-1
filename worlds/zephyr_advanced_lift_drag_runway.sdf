@@ -52,12 +52,12 @@
 
     <include>
       <uri>model://cmac_airfield</uri>
-      <pose degrees="true">0 0 0 0 0 97</pose>
+      <pose degrees="true">0 0 0 0 0 95.9</pose>
     </include>
 
     <include>
       <uri>model://zephyr_with_advanced_lift_drag</uri>
-      <pose degrees="true">0 0 0.422 -90 0 7</pose>
+      <pose degrees="true">0 0 0.422 -90 0 6</pose>
     </include>
 
   </world>

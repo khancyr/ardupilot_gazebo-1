@@ -52,7 +52,7 @@
 
     <include>
       <uri>model://cmac_airfield</uri>
-      <pose degrees="true">0 0 0 0 0 97</pose>
+      <pose degrees="true">0 0 0 0 0 95.9</pose>
     </include>
 
     <!-- The same aircraft with two aerodynamics plugins, 8 m apart: LiftDrag
@@ -61,7 +61,7 @@
     <include>
       <name>classic</name>
       <uri>model://zephyr_with_ardupilot</uri>
-      <pose degrees="true">-3.97 -0.487 0.422 -90 0 7</pose>
+      <pose degrees="true">-3.98 -0.425 0.422 -90 0 6</pose>
       <experimental:params>
         <visual element_id="zephyr::wing" action="add" name="stripe">
           <pose>0 -0.12 0 0 0 0</pose>
@@ -78,7 +78,7 @@
     <include>
       <name>advanced</name>
       <uri>model://zephyr_with_advanced_lift_drag</uri>
-      <pose degrees="true">3.97 0.487 0.422 -90 0 7</pose>
+      <pose degrees="true">3.98 0.425 0.422 -90 0 6</pose>
       <experimental:params>
         <plugin element_id="ArduPilotPlugin" action="modify">
           <instance>1</instance>

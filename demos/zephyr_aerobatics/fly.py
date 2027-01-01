@@ -34,7 +34,7 @@ APPLET = "libraries/AP_Scripting/applets/Aerobatics/FixedWing"
 # World origin, the home of every aircraft: ArduPilot adds the position in the
 # world that the plugin sends. This is on the runway of CMAC.
 LAT, LON, ALT = -35.363261, 149.165230, 584
-RUNWAY = math.radians(353)
+RUNWAY = math.radians(353.9)
 WORLDS = {  # world file, and per aircraft its name and its lane, m to the right
     "comparison": (
         "zephyr_lift_drag_comparison.sdf",
