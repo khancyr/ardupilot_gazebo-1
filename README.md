@@ -241,6 +241,10 @@ the runway, 15 m from its south end, and point along it, heading 354.
 gz sim -v4 -r iris_cmac.sdf
 ```
 
+The sun is overhead, so the shadow shows the place on the ground that is below
+the aircraft. Start SITL with `-L CMAC`: its built-in default location is
+rounded and puts the vehicle 0.6 m east of its place on the map.
+
 The layout was measured on that map, and the heights and the hills on the
 airfield made for RealFlight in
 [ArduPilot/SITL_Models](https://github.com/ArduPilot/SITL_Models). To change it,
