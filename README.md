@@ -233,15 +233,16 @@ two plugins.
 ### CMAC airfield
 
 `iris_cmac.sdf` and `zephyr_cmac.sdf` put the same vehicles on the field of the
-Canberra Model Aircraft Club, the default location of ArduPilot SITL. The
-runway is where ArduPilot's map shows it: vehicles start on its centreline, 10 m
-from its south end, heading 353.
+Canberra Model Aircraft Club, the default location of ArduPilot SITL. The field
+matches the MicrosoftHyb map that MAVProxy shows by default: vehicles start on
+the runway, 15 m from its south end, and point along it, heading 354.
 
 ```bash
 gz sim -v4 -r iris_cmac.sdf
 ```
 
-The layout comes from the airfield made for RealFlight in
+The layout was measured on that map, and the heights and the hills on the
+airfield made for RealFlight in
 [ArduPilot/SITL_Models](https://github.com/ArduPilot/SITL_Models). To change it,
 edit and run `models/cmac_airfield/generate.py`.
 
